@@ -2,7 +2,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
 use crate::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS};
-use crate::{cpu, pic, pit, port, println, process, scheduler};
+use crate::{cpu, keyboard, pic, pit, port, println, process, scheduler, serial, tty};
 
 const VECTOR_COUNT: usize = 256;
 const STUB_COUNT: usize = 48; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
@@ -14,6 +14,7 @@ const VECTOR_GENERAL_PROTECTION: u64 = 13;
 const VECTOR_PAGE_FAULT: u64 = 14;
 const VECTOR_TIMER: u64 = IRQ_BASE as u64;
 const VECTOR_KEYBOARD: u64 = IRQ_BASE as u64 + 1;
+const VECTOR_COM1: u64 = IRQ_BASE as u64 + 4;
 
 // Hata kodu olan istisnalar (8, 10-14, 17, 21, 29, 30) için CPU kodu kendisi iter;
 // diğerleri için sahte 0 iteriz ki yığın düzeni her vektörde aynı olsun.
@@ -213,8 +214,14 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
         }
         VECTOR_KEYBOARD => {
             let scancode = unsafe { port::inb(0x60) };
-            if scancode & 0x80 == 0 {
-                println!("tus: {:#04x}", scancode);
+            if let Some(character) = keyboard::translate(scancode) {
+                tty::input(character);
+            }
+            pic::end_of_interrupt(frame.vector as u8);
+        }
+        VECTOR_COM1 => {
+            while let Some(byte) = serial::read_byte() {
+                tty::input(byte);
             }
             pic::end_of_interrupt(frame.vector as u8);
         }

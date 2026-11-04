@@ -10,6 +10,9 @@ use crate::{boot, cpu, pmm, println, scheduler, vfs};
 const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
 const USER_STACK_PAGES: u64 = 16;
 const MAX_PATH: usize = 256;
+const MAX_ARGS: usize = 32;
+const MAX_ARG_BYTES: usize = 8 * 1024;
+const E2BIG: i64 = -7;
 
 #[derive(Debug)]
 pub enum SpawnError {
@@ -34,45 +37,65 @@ fn map_user_stack(aspace: &AddressSpace) -> Result<(), SpawnError> {
     Ok(())
 }
 
-/// `path`'teki programdan yeni bir adres alanı kurar. Dönen `u64` giriş noktasıdır.
-fn build_image(path: &str) -> Result<(AddressSpace, u64), SpawnError> {
+/// Yeni sürecin yığınını SysV başlangıç düzeniyle doldurur: en üstte argüman dizgeleri, altında
+/// `argc`, `argv[]`, NULL, `envp` (boş), NULL, `auxv` (AT_NULL) ve `rsp` 16'ya hizalı olarak argc'yi gösterir.
+fn setup_stack(aspace: &AddressSpace, args: &[&str]) -> Result<u64, SpawnError> {
+    let mut cursor = USER_STACK_TOP;
+    let mut addresses = Vec::new();
+    for arg in args.iter().rev() {
+        cursor -= arg.len() as u64 + 1;
+        // Yığın sayfaları sıfırlı olduğundan sonlandırıcı NUL kendiliğinden var.
+        write_user_memory(aspace, cursor, arg.as_bytes()).ok_or(SpawnError::OutOfMemory)?;
+        addresses.push(cursor);
+    }
+    addresses.reverse();
+
+    let mut words = alloc::vec![args.len() as u64];
+    words.extend(addresses);
+    words.extend([0, 0, 0, 0]); // argv sonu, envp sonu, auxv AT_NULL (tür, değer)
+    let stack_pointer = (cursor - words.len() as u64 * 8) & !0xF;
+    let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    write_user_memory(aspace, stack_pointer, &bytes).ok_or(SpawnError::OutOfMemory)?;
+    Ok(stack_pointer)
+}
+
+/// `path`'teki programdan yeni bir adres alanı kurar. Dönen değerler: adres alanı, giriş noktası, ilk `rsp`.
+fn build_image(path: &str, args: &[&str]) -> Result<(AddressSpace, u64, u64), SpawnError> {
     let image = vfs::read_file(path).map_err(SpawnError::Fs)?;
     let aspace = AddressSpace::new().map_err(|_| SpawnError::OutOfMemory)?;
-    let entry = match elf::load(&aspace, &image) {
-        Ok(entry) => entry,
+    let result = (|| {
+        let entry = elf::load(&aspace, &image).map_err(|error| match error {
+            ElfError::OutOfMemory => SpawnError::OutOfMemory,
+            other => SpawnError::BadImage(other),
+        })?;
+        map_user_stack(&aspace)?;
+        let stack_pointer = setup_stack(&aspace, args)?;
+        Ok((entry, stack_pointer))
+    })();
+    match result {
+        Ok((entry, stack_pointer)) => Ok((aspace, entry, stack_pointer)),
         Err(error) => {
             aspace.destroy();
-            return Err(match error {
-                ElfError::OutOfMemory => SpawnError::OutOfMemory,
-                other => SpawnError::BadImage(other),
-            });
+            Err(error)
         }
-    };
-    if let Err(error) = map_user_stack(&aspace) {
-        aspace.destroy();
-        return Err(error);
     }
-    Ok((aspace, entry))
 }
 
-/// `path`'teki programı yeni bir süreç olarak başlatır; mevcut görev onun ebeveyni olur.
-/// Konsola bağlı 0, 1, 2 tanımlayıcılarıyla başlar.
-pub fn spawn(path: &str) -> Result<u64, SpawnError> {
-    let (aspace, entry) = build_image(path)?;
-    // `_start` normal bir fonksiyon gibi çağrılmış sayılır: girişte rsp + 8 16'ya hizalı olmalı.
-    let frame = SyscallFrame::user_start(entry, USER_STACK_TOP - 8);
-    Ok(scheduler::spawn_user(aspace, Some(scheduler::current_id()), frame, FdTable::with_console()))
+/// `path`'teki programı `args` argümanlarıyla yeni bir süreç olarak başlatır; mevcut görev onun
+/// ebeveyni olur. Konsola bağlı 0, 1, 2 tanımlayıcılarıyla ve ebeveynin çalışma dizinindedir.
+pub fn spawn(path: &str, args: &[&str]) -> Result<u64, SpawnError> {
+    let (aspace, entry, stack_pointer) = build_image(path, args)?;
+    let frame = SyscallFrame::user_start(entry, stack_pointer);
+    Ok(scheduler::spawn_user(aspace, Some(scheduler::current_id()), frame, FdTable::with_console(), scheduler::current_cwd()))
 }
 
-/// Kullanıcı bellek aralığının her sayfasını çağıran sürecin adres alanında bulur ve
-/// `f(fiziksel adres, parça uzunluğu)` çağırır. Eşlenmemiş ya da kullanıcıya açık olmayan
-/// (veya `writable` isteniyorsa yazılamaz) sayfada `None` döner.
-fn for_each_user_chunk(ptr: u64, len: u64, writable: bool, mut f: impl FnMut(*mut u8, usize)) -> Option<()> {
+/// Verilen adres alanında `[ptr, ptr + len)` aralığının her sayfasını bulup `f(çekirdek işaretçisi, parça uzunluğu)`
+/// çağırır. Eşlenmemiş, kullanıcıya açık olmayan ya da (`writable` ise) yazılamaz bir sayfada `None` döner.
+fn for_each_chunk(aspace: &AddressSpace, ptr: u64, len: u64, writable: bool, mut f: impl FnMut(*mut u8, usize)) -> Option<()> {
     let end = ptr.checked_add(len)?;
     if end > USER_TOP {
         return None;
     }
-    let aspace = scheduler::current_aspace()?;
     let mut address = ptr;
     while address < end {
         let (phys, flags) = aspace.lookup(address)?;
@@ -87,10 +110,19 @@ fn for_each_user_chunk(ptr: u64, len: u64, writable: bool, mut f: impl FnMut(*mu
     Some(())
 }
 
+fn write_user_memory(aspace: &AddressSpace, ptr: u64, data: &[u8]) -> Option<()> {
+    let mut offset = 0;
+    for_each_chunk(aspace, ptr, data.len() as u64, true, |destination, chunk| {
+        unsafe { core::ptr::copy_nonoverlapping(data[offset..].as_ptr(), destination, chunk) };
+        offset += chunk;
+    })
+}
+
 /// Kullanıcı belleğinden `len` bayt kopyalar; her sayfa geçerli olmalı.
 pub fn copy_from_user(ptr: u64, len: u64) -> Option<Vec<u8>> {
+    let aspace = scheduler::current_aspace()?;
     let mut data = Vec::with_capacity(len as usize);
-    for_each_user_chunk(ptr, len, false, |source, chunk| {
+    for_each_chunk(&aspace, ptr, len, false, |source, chunk| {
         data.extend_from_slice(unsafe { core::slice::from_raw_parts(source, chunk) });
     })?;
     Some(data)
@@ -98,11 +130,8 @@ pub fn copy_from_user(ptr: u64, len: u64) -> Option<Vec<u8>> {
 
 /// `data`'yı kullanıcı belleğine yazar; sayfalar kullanıcıya açık ve yazılabilir olmalı.
 pub fn copy_to_user(ptr: u64, data: &[u8]) -> Option<()> {
-    let mut offset = 0;
-    for_each_user_chunk(ptr, data.len() as u64, true, |destination, chunk| {
-        unsafe { core::ptr::copy_nonoverlapping(data[offset..].as_ptr(), destination, chunk) };
-        offset += chunk;
-    })
+    let aspace = scheduler::current_aspace()?;
+    write_user_memory(&aspace, ptr, data)
 }
 
 /// NUL ile biten bir kullanıcı dizgesini (en fazla `MAX_PATH - 1` bayt) okur.
@@ -118,6 +147,26 @@ pub fn copy_cstr_from_user(ptr: u64) -> Option<String> {
     None
 }
 
+/// `argv` işaretçi dizisini (NULL ile biten) ve gösterdiği dizgeleri okur.
+fn copy_argv(argv_ptr: u64) -> Result<Vec<String>, i64> {
+    let mut args = Vec::new();
+    let mut total = 0;
+    for index in 0..MAX_ARGS as u64 {
+        let pointer_bytes = copy_from_user(argv_ptr.checked_add(index * 8).ok_or(syscall::EFAULT)?, 8).ok_or(syscall::EFAULT)?;
+        let pointer = u64::from_le_bytes(pointer_bytes.try_into().map_err(|_| syscall::EFAULT)?);
+        if pointer == 0 {
+            return Ok(args);
+        }
+        let arg = copy_cstr_from_user(pointer).ok_or(syscall::EFAULT)?;
+        total += arg.len() + 1;
+        if total > MAX_ARG_BYTES {
+            return Err(E2BIG);
+        }
+        args.push(arg);
+    }
+    Err(E2BIG)
+}
+
 /// Çağıran sürecin kopyasını oluşturur. Çocuk aynı noktadan 0 döndürerek devam eder.
 pub fn fork(frame: &SyscallFrame) -> i64 {
     let Some(parent_aspace) = scheduler::current_aspace() else {
@@ -128,16 +177,28 @@ pub fn fork(frame: &SyscallFrame) -> i64 {
     };
     let mut child_frame = *frame;
     child_frame.rax = 0;
-    scheduler::spawn_user(child_aspace, Some(scheduler::current_id()), child_frame, scheduler::current_fds()) as i64
+    scheduler::spawn_user(child_aspace, Some(scheduler::current_id()), child_frame, scheduler::current_fds(), scheduler::current_cwd()) as i64
 }
 
-/// Çağıran sürecin programını `path`'teki başka bir programla değiştirir. Başarılıysa
-/// `frame` yeni programın başlangıcına yönlendirilir; açık dosya tanımlayıcıları korunur.
-pub fn exec(frame: &mut SyscallFrame, path_ptr: u64) -> i64 {
+/// Çağıran sürecin programını `path`'teki başka bir programla değiştirir. `argv_ptr` boşsa
+/// argüman olarak yalnızca yol verilir. Başarılıysa `frame` yeni programın başlangıcına
+/// yönlendirilir; açık dosya tanımlayıcıları ve çalışma dizini korunur.
+pub fn exec(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64) -> i64 {
     let Some(path) = copy_cstr_from_user(path_ptr) else {
         return syscall::EFAULT;
     };
-    let (new_aspace, entry) = match build_image(&path) {
+    let path = scheduler::absolute_path(&path);
+    let args = if argv_ptr == 0 {
+        alloc::vec![path.clone()]
+    } else {
+        match copy_argv(argv_ptr) {
+            Ok(args) => args,
+            Err(errno) => return errno,
+        }
+    };
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let (new_aspace, entry, stack_pointer) = match build_image(&path, &arg_refs) {
         Ok(result) => result,
         Err(SpawnError::Fs(errno)) => return errno,
         Err(SpawnError::OutOfMemory) => return syscall::ENOMEM,
@@ -150,7 +211,7 @@ pub fn exec(frame: &mut SyscallFrame, path_ptr: u64) -> i64 {
     if let Some(old) = scheduler::replace_aspace(new_aspace) {
         old.destroy();
     }
-    *frame = SyscallFrame::user_start(entry, USER_STACK_TOP - 8);
+    *frame = SyscallFrame::user_start(entry, stack_pointer);
     0
 }
 

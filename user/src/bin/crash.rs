@@ -1,12 +1,13 @@
 #![no_std]
 #![no_main]
 
-use userland::println;
+use userland::{entry, println};
 
-#[unsafe(no_mangle)]
-pub extern "C" fn _start() -> ! {
+fn main(_args: &[&str]) -> i32 {
     println!("crash: null isaretciyi okuyorum");
     let value = unsafe { core::ptr::read_volatile(core::ptr::null::<u8>()) };
     println!("buraya gelmemeliydi: {}", value);
-    userland::exit(1)
+    1
 }
+
+entry!(main);

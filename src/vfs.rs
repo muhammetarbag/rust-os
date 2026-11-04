@@ -95,6 +95,20 @@ fn normalize(path: &str) -> Result<Vec<String>, Errno> {
     Ok(components)
 }
 
+/// Mutlak yolu temizlenmiş, tek eğik çizgili kanonik biçime getirir (`/a/../b//c` → `/b/c`).
+pub fn canonical(path: &str) -> Result<String, Errno> {
+    let components = normalize(path)?;
+    if components.is_empty() {
+        return Ok(String::from("/"));
+    }
+    let mut result = String::new();
+    for component in components {
+        result.push('/');
+        result.push_str(&component);
+    }
+    Ok(result)
+}
+
 /// En uzun eşleşen bağlama noktasını bulur ve kalan bileşenlerle birlikte döndürür.
 fn find_mount(components: &[String]) -> (Arc<dyn Filesystem>, usize) {
     let mounts = MOUNTS.lock();

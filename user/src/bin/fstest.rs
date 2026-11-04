@@ -2,8 +2,8 @@
 #![no_main]
 
 use userland::{
-    EEXIST, EISDIR, ENOENT, ENOTEMPTY, EROFS, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_END, SEEK_SET, Stat, close, dup2, exit, fork, fstat, lseek, mkdir, open, println, read, readdir,
-    unlink, waitpid, write,
+    EEXIST, EISDIR, ENOENT, ENOTEMPTY, EROFS, O_APPEND, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, SEEK_END, SEEK_SET, Stat, close, dup2, entry, exit, fork, fstat, lseek, mkdir, open, println,
+    read, readdir, unlink, waitpid, write,
 };
 
 /// Koşul sağlanmazsa hangi adımda düştüğünü yazıp o numarayla çıkar.
@@ -16,7 +16,9 @@ macro_rules! ensure {
     };
 }
 
-fn list(path: &str, names: &mut [[u8; 32]; 8]) -> usize {
+const MAX_NAMES: usize = 32;
+
+fn list(path: &str, names: &mut [[u8; 32]; MAX_NAMES]) -> usize {
     let fd = open(path, O_RDONLY);
     ensure!(40, fd >= 0);
     let mut count = 0;
@@ -36,12 +38,11 @@ fn list(path: &str, names: &mut [[u8; 32]; 8]) -> usize {
     count
 }
 
-fn has(names: &[[u8; 32]; 8], count: usize, wanted: &str) -> bool {
+fn has(names: &[[u8; 32]; MAX_NAMES], count: usize, wanted: &str) -> bool {
     names[..count].iter().any(|name| name.starts_with(wanted.as_bytes()) && name[wanted.len()] == 0)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn _start() -> ! {
+fn main(_args: &[&str]) -> i32 {
     // 1) /bin (tar, salt okunur) içindeki bir programı oku
     let fd = open("/bin/hello", O_RDONLY);
     ensure!(1, fd >= 3);
@@ -80,7 +81,7 @@ pub extern "C" fn _start() -> ! {
     let fd = open("/tmp/d/x", O_CREAT | O_WRONLY);
     ensure!(32, fd >= 0);
     close(fd as u64);
-    let mut names = [[0u8; 32]; 8];
+    let mut names = [[0u8; 32]; MAX_NAMES];
     let count = list("/tmp", &mut names);
     ensure!(33, count == 2 && has(&names, count, "a.txt") && has(&names, count, "d"));
     let count = list("/bin", &mut names);
@@ -125,5 +126,7 @@ pub extern "C" fn _start() -> ! {
     ensure!(81, close(77) < 0);
 
     println!("fstest: tum adimlar basarili");
-    exit(0)
+    0
 }
+
+entry!(main);

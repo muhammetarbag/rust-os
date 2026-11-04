@@ -11,8 +11,10 @@ mod gdt;
 mod heap;
 mod idt;
 mod initrd;
+mod keyboard;
 mod memtest;
 mod pic;
+mod pipe;
 mod pit;
 mod pmm;
 mod port;
@@ -25,9 +27,11 @@ mod sync;
 mod syscall;
 mod sysfile;
 mod tarfs;
+mod tty;
 mod usertest;
 mod vfs;
 mod vmm;
+mod waitqueue;
 
 use core::arch::asm;
 
@@ -43,6 +47,7 @@ pub extern "C" fn _start() -> ! {
     idt::init();
     pic::init();
     pit::init(TIMER_HZ);
+    serial::enable_rx_interrupt();
     println!("GDT, IDT, PIC ve PIT hazir");
 
     unsafe { asm!("int3") };
@@ -72,7 +77,11 @@ pub extern "C" fn _start() -> ! {
     schedtest::run();
     usertest::run();
 
-    cpu::halt_loop()
+    println!("kabuk baslatiliyor");
+    let shell = process::spawn("/bin/sh", &["sh"]).expect("kabuk baslatilamadi");
+    let (_, code) = scheduler::wait(Some(shell)).expect("kabuk beklenemedi");
+    println!("kabuk {} koduyla cikti, sistem kapatiliyor", code);
+    cpu::qemu_exit(code as u8)
 }
 
 #[panic_handler]

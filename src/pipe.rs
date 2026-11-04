@@ -1,0 +1,120 @@
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+
+use crate::files::Handle;
+use crate::sync::SpinLock;
+use crate::syscall::{EBADF, EPIPE};
+use crate::vfs::Errno;
+use crate::waitqueue::WaitQueue;
+
+const CAPACITY: usize = 4096;
+
+struct PipeState {
+    buffer: VecDeque<u8>,
+    /// Açık okuma ucu nesnesi sayısı. Aynı nesneye `dup2`/`fork` ile birden çok tanımlayıcı
+    /// bağlı olabilir; sayı yalnızca nesne düşünce azalır.
+    readers: usize,
+    writers: usize,
+}
+
+struct Pipe {
+    state: SpinLock<PipeState>,
+    /// Hem okuyucular (veri bekleyen) hem yazıcılar (yer bekleyen) burada uyur.
+    waiters: WaitQueue,
+}
+
+pub struct PipeReader(Arc<Pipe>);
+pub struct PipeWriter(Arc<Pipe>);
+
+/// (okuma ucu, yazma ucu)
+pub fn create() -> (Arc<dyn Handle>, Arc<dyn Handle>) {
+    let pipe = Arc::new(Pipe {
+        state: SpinLock::new(PipeState {
+            buffer: VecDeque::new(),
+            readers: 1,
+            writers: 1,
+        }),
+        waiters: WaitQueue::new(),
+    });
+    (Arc::new(PipeReader(pipe.clone())), Arc::new(PipeWriter(pipe)))
+}
+
+impl Handle for PipeReader {
+    /// Veri gelene ya da tüm yazıcılar kapanana kadar bekler. 0 dönüşü dosya sonudur.
+    fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let mut count = 0;
+        self.0.waiters.wait_until(|| {
+            let mut state = self.0.state.lock();
+            if !state.buffer.is_empty() {
+                while count < buffer.len() {
+                    match state.buffer.pop_front() {
+                        Some(byte) => {
+                            buffer[count] = byte;
+                            count += 1;
+                        }
+                        None => break,
+                    }
+                }
+                true
+            } else {
+                state.writers == 0
+            }
+        });
+        if count > 0 {
+            self.0.waiters.wake_all();
+        }
+        Ok(count)
+    }
+
+    fn write(&self, _buffer: &[u8]) -> Result<usize, Errno> {
+        Err(EBADF)
+    }
+}
+
+impl Handle for PipeWriter {
+    fn read(&self, _buffer: &mut [u8]) -> Result<usize, Errno> {
+        Err(EBADF)
+    }
+
+    /// Tamamı yazılana kadar bekler. Okuyucu kalmadıysa `EPIPE` döner (sinyal altyapısı yok).
+    fn write(&self, buffer: &[u8]) -> Result<usize, Errno> {
+        let mut written = 0;
+        let mut broken = false;
+        while written < buffer.len() && !broken {
+            self.0.waiters.wait_until(|| {
+                let mut state = self.0.state.lock();
+                if state.readers == 0 {
+                    broken = true;
+                    return true;
+                }
+                let room = CAPACITY - state.buffer.len();
+                if room == 0 {
+                    return false;
+                }
+                let count = room.min(buffer.len() - written);
+                state.buffer.extend(&buffer[written..written + count]);
+                written += count;
+                true
+            });
+            self.0.waiters.wake_all();
+        }
+        if broken && written == 0 { Err(EPIPE) } else { Ok(written) }
+    }
+}
+
+impl Drop for PipeReader {
+    fn drop(&mut self) {
+        self.0.state.lock().readers -= 1;
+        self.0.waiters.wake_all();
+    }
+}
+
+impl Drop for PipeWriter {
+    fn drop(&mut self) {
+        self.0.state.lock().writers -= 1;
+        self.0.waiters.wake_all();
+    }
+}

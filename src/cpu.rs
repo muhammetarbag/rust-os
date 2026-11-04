@@ -26,6 +26,13 @@ pub fn halt_loop() -> ! {
     }
 }
 
+/// QEMU'daki `isa-debug-exit` aygıtına yazarak sanal makineyi kapatır; QEMU süreci
+/// `(code << 1) | 1` koduyla çıkar. Aygıt yoksa (gerçek donanım) yalnızca durur.
+pub fn qemu_exit(code: u8) -> ! {
+    unsafe { crate::port::outb(0xF4, code) };
+    halt_loop()
+}
+
 pub fn read_cr2() -> u64 {
     let value: u64;
     unsafe { asm!("mov {}, cr2", out(reg) value, options(nomem, nostack, preserves_flags)) };

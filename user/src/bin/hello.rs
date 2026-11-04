@@ -1,10 +1,11 @@
 #![no_std]
 #![no_main]
 
-use userland::{exit, getpid, println};
+use userland::{entry, getpid, println};
 
-#[unsafe(no_mangle)]
-pub extern "C" fn _start() -> ! {
-    println!("merhaba kullanici alani! pid={}", getpid());
-    exit(0)
+fn main(args: &[&str]) -> i32 {
+    println!("merhaba kullanici alani! pid={} argc={}", getpid(), args.len());
+    0
 }
+
+entry!(main);

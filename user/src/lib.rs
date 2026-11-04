@@ -11,12 +11,15 @@ pub const SYS_CLOSE: u64 = 3;
 pub const SYS_STAT: u64 = 4;
 pub const SYS_FSTAT: u64 = 5;
 pub const SYS_LSEEK: u64 = 8;
+pub const SYS_PIPE: u64 = 22;
 pub const SYS_DUP2: u64 = 33;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_FORK: u64 = 57;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAIT4: u64 = 61;
+pub const SYS_GETCWD: u64 = 79;
+pub const SYS_CHDIR: u64 = 80;
 pub const SYS_MKDIR: u64 = 83;
 pub const SYS_UNLINK: u64 = 87;
 pub const SYS_READDIR: u64 = 400;
@@ -43,6 +46,7 @@ pub const SEEK_CUR: u64 = 1;
 pub const SEEK_END: u64 = 2;
 
 const MAX_PATH: usize = 256;
+const MAX_ARGS: usize = 32;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -144,8 +148,39 @@ pub fn fork() -> i64 {
     syscall(SYS_FORK, 0, 0, 0)
 }
 
-pub fn exec(path: &str) -> i64 {
-    with_cstr(path, |ptr| syscall(SYS_EXECVE, ptr, 0, 0)).unwrap_or(-36)
+/// `path` programını `args` argümanlarıyla (args[0] program adıdır) çalıştırır. Başarılıysa dönmez.
+pub fn exec(path: &str, args: &[&str]) -> i64 {
+    let mut strings = [0u8; 1024];
+    let mut pointers = [0u64; MAX_ARGS + 1];
+    if path.len() + 1 > MAX_PATH {
+        return -36;
+    }
+    strings[..path.len()].copy_from_slice(path.as_bytes());
+    let mut used = path.len() + 1;
+    for (index, arg) in args.iter().enumerate() {
+        if index >= MAX_ARGS || used + arg.len() + 1 > strings.len() {
+            return -7;
+        }
+        pointers[index] = strings.as_ptr() as u64 + used as u64;
+        strings[used..used + arg.len()].copy_from_slice(arg.as_bytes());
+        used += arg.len() + 1;
+    }
+    syscall(SYS_EXECVE, strings.as_ptr() as u64, pointers.as_ptr() as u64, 0)
+}
+
+/// Okuma ve yazma uçlarını dizinin 0. ve 1. elemanına koyar.
+pub fn pipe(descriptors: &mut [i32; 2]) -> i64 {
+    syscall(SYS_PIPE, descriptors.as_mut_ptr() as u64, 0, 0)
+}
+
+pub fn chdir(path: &str) -> i64 {
+    with_cstr(path, |ptr| syscall(SYS_CHDIR, ptr, 0, 0)).unwrap_or(-36)
+}
+
+/// Çalışma dizinini `buffer`'a yazar ve metnin uzunluğunu (NUL hariç) döndürür; hata durumunda negatif.
+pub fn getcwd(buffer: &mut [u8]) -> i64 {
+    let result = syscall(SYS_GETCWD, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0);
+    if result > 0 { result - 1 } else { result }
 }
 
 /// `pid <= 0` ise herhangi bir çocuğu bekler. Çocuğun pid'ini ya da negatif hata kodunu döndürür;
@@ -163,6 +198,52 @@ pub fn waitpid(pid: u64) -> i64 {
 
 pub fn sleep(ticks: u64) {
     syscall(SYS_SLEEP, ticks, 0, 0);
+}
+
+core::arch::global_asm!(
+    r#"
+    .section .text
+    .global _start
+    _start:
+        mov rdi, rsp
+        and rsp, -16
+        call __user_start
+        ud2
+    "#
+);
+
+unsafe extern "Rust" {
+    fn __user_main(args: &[&str]) -> i32;
+}
+
+/// `_start`'tan çağrılır: yığındaki `argc`/`argv`'yi ayrıştırıp programın `main`'ini çalıştırır.
+#[unsafe(no_mangle)]
+extern "C" fn __user_start(stack: *const u64) -> ! {
+    let argc = unsafe { *stack } as usize;
+    let argv = unsafe { stack.add(1) } as *const *const u8;
+    let mut args = [""; MAX_ARGS];
+    let count = argc.min(MAX_ARGS);
+    for (index, slot) in args.iter_mut().enumerate().take(count) {
+        let pointer = unsafe { *argv.add(index) };
+        let mut length = 0;
+        while unsafe { *pointer.add(length) } != 0 {
+            length += 1;
+        }
+        *slot = core::str::from_utf8(unsafe { core::slice::from_raw_parts(pointer, length) }).unwrap_or("");
+    }
+    let code = unsafe { __user_main(&args[..count]) };
+    exit(code)
+}
+
+/// Programın giriş noktasını bildirir: `userland::entry!(main);` ile `fn main(args: &[&str]) -> i32`.
+#[macro_export]
+macro_rules! entry {
+    ($main:path) => {
+        #[unsafe(no_mangle)]
+        pub fn __user_main(args: &[&str]) -> i32 {
+            $main(args)
+        }
+    };
 }
 
 struct Stdout;

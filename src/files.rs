@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use crate::sync::SpinLock;
 use crate::syscall::{EBADF, EINVAL, EMFILE, ENOTDIR, ESPIPE};
 use crate::vfs::{Errno, Resolved, Stat};
-use crate::print;
+use crate::{print, tty};
 
 const MAX_FDS: usize = 64;
 
@@ -86,12 +86,12 @@ impl FdTable {
     }
 }
 
-/// Seri porta yazan basit konsol. Okuma şimdilik hemen dosya sonu döner (klavye M7'de).
+/// Konsol: yazma seri porta gider, okuma TTY'den (klavye ya da seri giriş) satır satır gelir.
 pub struct Console;
 
 impl Handle for Console {
-    fn read(&self, _buffer: &mut [u8]) -> Result<usize, Errno> {
-        Ok(0)
+    fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
+        Ok(tty::read(buffer))
     }
 
     fn write(&self, buffer: &[u8]) -> Result<usize, Errno> {

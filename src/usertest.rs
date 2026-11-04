@@ -2,7 +2,7 @@ use crate::{cpu, syscall};
 use crate::{pit, pmm, println, process, scheduler};
 
 fn run_program(path: &str) -> i32 {
-    let pid = process::spawn(path).expect("program baslatilamadi");
+    let pid = process::spawn(path, &[path]).expect("program baslatilamadi");
     let (waited, code) = scheduler::wait(Some(pid)).expect("wait basarisiz");
     assert_eq!(waited, pid);
     code
@@ -38,7 +38,7 @@ pub fn run() {
     assert_eq!(run_program("/bin/fstest"), 0);
     println!("[ok] dosya sistemi: open/read/write/lseek/stat/mkdir/readdir/unlink/dup2, /bin salt okunur, /tmp yazilabilir");
 
-    assert!(matches!(process::spawn("/bin/olmayan"), Err(process::SpawnError::Fs(syscall::ENOENT))));
+    assert!(matches!(process::spawn("/bin/olmayan", &["olmayan"]), Err(process::SpawnError::Fs(syscall::ENOENT))));
 
     // Zombi görevlerin yığınları bir sonraki zamanlama turunda serbest kalır.
     wait_ticks(5);

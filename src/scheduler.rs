@@ -3,10 +3,10 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-
-use alloc::sync::Arc;
 
 use crate::files::{FdTable, Handle};
 use crate::sync::SpinLock;
@@ -78,6 +78,7 @@ struct Task {
     parent: Option<u64>,
     idle: bool,
     fds: FdTable,
+    cwd: String,
 }
 
 struct Scheduler {
@@ -141,6 +142,7 @@ pub fn init() {
             parent: None,
             idle: false,
             fds: FdTable::with_console(),
+            cwd: String::from("/"),
         }));
     }
     spawn_thread(idle_loop, true);
@@ -175,12 +177,13 @@ fn spawn_thread(entry: fn(), idle: bool) -> u64 {
         parent: None,
         idle,
         fds: FdTable::new(),
+        cwd: String::from("/"),
     })
 }
 
 /// Ring 3'te `frame` bağlamıyla başlayacak bir süreç görevi oluşturur. Görev ilk
 /// çalıştırıldığında `syscall_exit_path` hazırlanan çerçeveyi geri yükleyip `sysretq` yapar.
-pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame, fds: FdTable) -> u64 {
+pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame, fds: FdTable, cwd: String) -> u64 {
     let (stack, top) = alloc_stack();
     let frame_address = top - size_of::<SyscallFrame>() as u64;
     let rsp = frame_address - 7 * 8;
@@ -200,6 +203,7 @@ pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame
         parent,
         idle: false,
         fds,
+        cwd,
     })
 }
 
@@ -364,6 +368,53 @@ pub fn fd_dup2(old: usize, new: usize) -> Result<(), Errno> {
     };
     drop(replaced);
     Ok(())
+}
+
+pub fn current_cwd() -> String {
+    let scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].cwd.clone()
+}
+
+pub fn set_cwd(cwd: String) {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].cwd = cwd;
+}
+
+/// Göreli yolu çalışma dizinine göre mutlak yapar (zaten mutlaksa olduğu gibi bırakır).
+pub fn absolute_path(path: &str) -> String {
+    if path.starts_with('/') {
+        return path.to_string();
+    }
+    let mut full = current_cwd();
+    if !full.ends_with('/') {
+        full.push('/');
+    }
+    full.push_str(path);
+    full
+}
+
+/// Mevcut görevi, bir `WaitQueue::wake_all` onu uyandırana kadar uyutur. Kesmeler kapalıyken
+/// çağrılmalı; uyandığında koşulu yeniden denetlemek çağırana aittir.
+pub fn block_current() {
+    debug_assert!(!cpu::interrupts_enabled());
+    {
+        let mut scheduler = SCHEDULER.lock();
+        let index = scheduler.index_of(scheduler.current);
+        scheduler.tasks[index].state = State::Blocked;
+    }
+    schedule();
+}
+
+/// `block_current` ile uyuyan görevi hazır yapar (uyumuyorsa hiçbir şey yapmaz).
+pub fn wake(id: u64) {
+    let mut scheduler = SCHEDULER.lock();
+    if let Some(index) = scheduler.tasks.iter().position(|task| task.id == id) {
+        if scheduler.tasks[index].state == State::Blocked {
+            scheduler.tasks[index].state = State::Ready;
+        }
+    }
 }
 
 /// `fork` için: çağıran sürecin tanımlayıcı tablosunun kopyası (nesneler paylaşılır).

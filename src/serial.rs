@@ -26,6 +26,20 @@ impl SerialPort {
         }
     }
 
+    fn enable_rx_interrupt(&self) {
+        unsafe { outb(self.base + 1, 0x01) };
+    }
+
+    fn read_byte(&self) -> Option<u8> {
+        unsafe {
+            if inb(self.base + 5) & 0x01 != 0 {
+                Some(inb(self.base))
+            } else {
+                None
+            }
+        }
+    }
+
     fn write_byte(&self, byte: u8) {
         unsafe {
             while inb(self.base + 5) & 0x20 == 0 {}
@@ -47,6 +61,16 @@ static SERIAL: SpinLock<SerialPort> = SpinLock::new(SerialPort::new(COM1));
 
 pub fn init() {
     SERIAL.lock().init();
+}
+
+/// Gelen baytlar için IRQ4'ü açar (PIC maskesi ayrıca açılmalı).
+pub fn enable_rx_interrupt() {
+    SERIAL.lock().enable_rx_interrupt();
+}
+
+/// Alım FIFO'sundaki bir baytı okur (yoksa `None`).
+pub fn read_byte() -> Option<u8> {
+    SERIAL.lock().read_byte()
 }
 
 pub fn _print(args: fmt::Arguments) {

@@ -75,10 +75,10 @@ Makinede durum (2026-11-04): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64`
 - Bitti ölçütü: Kullanıcı programı `open`/`read`/`write`/`close` ile dosyalara erişiyor; yazılan veri QEMU yeniden başlatılınca disk imajında duruyor. Kısmen sağlandı (2026-11-04): dosya erişimi çalışıyor (`fstest`), ama veri yalnızca bellekte; kalıcılık için disk sürücüsü eksik. Ayrıntı: `notes/m6-dosya-sistemi.md`.
 
 ### M7: Terminal ve shell (~3-4 hafta)
-- [ ] Klavye sürücüsü, TTY ve satır düzenleme
-- [ ] Pipe, dosya tanımlayıcıları, `dup2`
-- [ ] Kendi yazdığın shell: komut çalıştırma, yönlendirme, pipe
-- Bitti ölçütü: Shell açılıyor; `ls | grep x > out.txt` benzeri bir komut çalışıyor (komutlar senin yazdığın basit programlar olabilir).
+- [x] Klavye sürücüsü, TTY ve satır düzenleme
+- [x] Pipe, dosya tanımlayıcıları, `dup2`
+- [x] Kendi yazdığın shell: komut çalıştırma, yönlendirme, pipe
+- Bitti ölçütü: Shell açılıyor; `ls | grep x > out.txt` benzeri bir komut çalışıyor (komutlar senin yazdığın basit programlar olabilir). Sağlandı (2026-11-04): `tests/shell_test.py` 20/20 geçti; ayrıntı: `notes/m7-terminal.md`. Etkileşim seri port üzerinden (`./run.sh` terminalinde yazılır).
 
 ### M8: libc portu ve dış programlar (~8-16 hafta, belirsiz)
 - [ ] Bir C kütüphanesi seçimi ve port: musl (küçük, temiz) ya da Rust tarafında relibc. Kararı M7 sonunda birlikte veririz.

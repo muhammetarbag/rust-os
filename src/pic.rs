@@ -8,7 +8,7 @@ const PIC2_DATA: u16 = 0xA1;
 const END_OF_INTERRUPT: u8 = 0x20;
 
 /// İki PIC'i IRQ'lar işlemci istisnalarıyla (0-31) çakışmasın diye 32-47'ye taşır.
-/// Yalnızca IRQ0 (zamanlayıcı) ve IRQ1 (klavye) açık bırakılır.
+/// Yalnızca IRQ0 (zamanlayıcı), IRQ1 (klavye) ve IRQ4 (COM1) açık bırakılır.
 pub fn init() {
     unsafe {
         outb(PIC1_COMMAND, 0x11); // başlatma: ICW4 gelecek
@@ -27,7 +27,7 @@ pub fn init() {
         io_wait();
         outb(PIC2_DATA, 0x01);
         io_wait();
-        outb(PIC1_DATA, 0b1111_1100);
+        outb(PIC1_DATA, 0b1110_1100); // IRQ0 (zamanlayıcı), IRQ1 (klavye), IRQ4 (COM1) açık
         outb(PIC2_DATA, 0xFF);
     }
 }
