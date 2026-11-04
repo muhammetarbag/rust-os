@@ -42,10 +42,10 @@ Makinede durum (2026-11-04): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64`
 - Öğrenilen: Port I/O, `unsafe` sınırı, `core::fmt`, spinlock.
 
 ### M2: İstisnalar ve kesmeler (~2-3 hafta)
-- [ ] GDT, TSS, IDT
-- [ ] Breakpoint ve double fault handler (ayrı stack ile)
-- [ ] Zamanlayıcı kesmesi (PIT ya da LAPIC timer), klavye kesmesi
-- Bitti ölçütü: `int3` yakalanıp loglanıyor; kasıtlı page fault double fault'a düşmeden anlamlı hata veriyor; timer tick'leri sayılıyor.
+- [x] GDT, TSS, IDT
+- [x] Breakpoint ve double fault handler (ayrı stack ile)
+- [x] Zamanlayıcı kesmesi (PIT, PIC üzerinden), klavye kesmesi
+- Bitti ölçütü: `int3` yakalanıp loglanıyor; kasıtlı page fault double fault'a düşmeden anlamlı hata veriyor; timer tick'leri sayılıyor. Sağlandı (2026-11-04), ayrıntı: `notes/m2-kesmeler.md`. Not: Timer için PIT seçildi, LAPIC değil (APIC çoklu çekirdekle birlikte gerekirse sonra).
 - Öğrenilen: Privilege seviyeleri, interrupt stack, APIC/PIC, EOI.
 
 ### M3: Bellek yönetimi (~4-6 hafta, ilk büyük duvar)

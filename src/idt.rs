@@ -1,0 +1,223 @@
+use core::arch::{asm, global_asm};
+use core::mem::size_of;
+
+use crate::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS};
+use crate::{cpu, pic, pit, port, println};
+
+const VECTOR_COUNT: usize = 256;
+const STUB_COUNT: usize = 48; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
+
+pub const IRQ_BASE: u8 = 32;
+const VECTOR_BREAKPOINT: u64 = 3;
+const VECTOR_DOUBLE_FAULT: u64 = 8;
+const VECTOR_GENERAL_PROTECTION: u64 = 13;
+const VECTOR_PAGE_FAULT: u64 = 14;
+const VECTOR_TIMER: u64 = IRQ_BASE as u64;
+const VECTOR_KEYBOARD: u64 = IRQ_BASE as u64 + 1;
+
+// Hata kodu olan istisnalar (8, 10-14, 17, 21, 29, 30) için CPU kodu kendisi iter;
+// diğerleri için sahte 0 iteriz ki yığın düzeni her vektörde aynı olsun.
+global_asm!(
+    r#"
+    .macro ISR_NOERR vec
+    isr_stub_\vec:
+        push 0
+        push \vec
+        jmp isr_common
+    .endm
+
+    .macro ISR_ERR vec
+    isr_stub_\vec:
+        push \vec
+        jmp isr_common
+    .endm
+
+    .section .text
+    .irp vec, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
+        ISR_NOERR \vec
+    .endr
+    .irp vec, 8,10,11,12,13,14,17,21,29,30
+        ISR_ERR \vec
+    .endr
+
+    isr_common:
+        push rax
+        push rbx
+        push rcx
+        push rdx
+        push rsi
+        push rdi
+        push rbp
+        push r8
+        push r9
+        push r10
+        push r11
+        push r12
+        push r13
+        push r14
+        push r15
+        mov rdi, rsp
+        cld
+        call interrupt_handler
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop r11
+        pop r10
+        pop r9
+        pop r8
+        pop rbp
+        pop rdi
+        pop rsi
+        pop rdx
+        pop rcx
+        pop rbx
+        pop rax
+        add rsp, 16
+        iretq
+
+    .section .rodata
+    .global isr_stub_table
+    isr_stub_table:
+    .irp vec, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
+        .quad isr_stub_\vec
+    .endr
+    "#
+);
+
+unsafe extern "C" {
+    static isr_stub_table: [u64; STUB_COUNT];
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct InterruptFrame {
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    r11: u64,
+    r10: u64,
+    r9: u64,
+    r8: u64,
+    rbp: u64,
+    rdi: u64,
+    rsi: u64,
+    rdx: u64,
+    rcx: u64,
+    rbx: u64,
+    rax: u64,
+    vector: u64,
+    error_code: u64,
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Entry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    zero: u32,
+}
+
+impl Entry {
+    const MISSING: Self = Self {
+        offset_low: 0,
+        selector: 0,
+        ist: 0,
+        type_attr: 0,
+        offset_mid: 0,
+        offset_high: 0,
+        zero: 0,
+    };
+
+    fn interrupt_gate(handler: u64, ist: u8) -> Self {
+        Self {
+            offset_low: handler as u16,
+            selector: KERNEL_CS,
+            ist,
+            type_attr: 0x8E, // mevcut, ring 0, 64-bit kesme geçidi
+            offset_mid: (handler >> 16) as u16,
+            offset_high: (handler >> 32) as u32,
+            zero: 0,
+        }
+    }
+}
+
+static mut IDT: [Entry; VECTOR_COUNT] = [Entry::MISSING; VECTOR_COUNT];
+
+#[repr(C, packed)]
+struct DescriptorTablePointer {
+    limit: u16,
+    base: u64,
+}
+
+pub fn init() {
+    unsafe {
+        let idt = (&raw mut IDT).cast::<Entry>();
+        for vector in 0..STUB_COUNT {
+            let ist = if vector as u64 == VECTOR_DOUBLE_FAULT {
+                DOUBLE_FAULT_IST_INDEX
+            } else {
+                0
+            };
+            idt.add(vector).write(Entry::interrupt_gate(isr_stub_table[vector], ist));
+        }
+
+        let pointer = DescriptorTablePointer {
+            limit: (size_of::<[Entry; VECTOR_COUNT]>() - 1) as u16,
+            base: &raw const IDT as u64,
+        };
+        asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
+    match frame.vector {
+        VECTOR_BREAKPOINT => {
+            println!("BREAKPOINT rip={:#x}", frame.rip);
+        }
+        VECTOR_DOUBLE_FAULT => {
+            panic!("DOUBLE FAULT\n{:#x?}", frame);
+        }
+        VECTOR_GENERAL_PROTECTION => {
+            panic!("GENERAL PROTECTION FAULT error_code={:#x}\n{:#x?}", frame.error_code, frame);
+        }
+        VECTOR_PAGE_FAULT => {
+            panic!(
+                "PAGE FAULT adres={:#x} error_code={:#x}\n{:#x?}",
+                cpu::read_cr2(),
+                frame.error_code,
+                frame
+            );
+        }
+        VECTOR_TIMER => {
+            pit::tick();
+            pic::end_of_interrupt(frame.vector as u8);
+        }
+        VECTOR_KEYBOARD => {
+            let scancode = unsafe { port::inb(0x60) };
+            if scancode & 0x80 == 0 {
+                println!("tus: {:#04x}", scancode);
+            }
+            pic::end_of_interrupt(frame.vector as u8);
+        }
+        vector if vector < IRQ_BASE as u64 => {
+            panic!("ISTISNA {} error_code={:#x}\n{:#x?}", vector, frame.error_code, frame);
+        }
+        vector => {
+            println!("beklenmeyen IRQ vektoru {}", vector);
+            pic::end_of_interrupt(vector as u8);
+        }
+    }
+}

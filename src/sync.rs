@@ -2,6 +2,10 @@ use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::cpu;
+
+/// Kesme güvenli spinlock: kilit tutulurken kesmeler kapalıdır. Böylece aynı
+/// kilidi isteyen bir kesme işleyicisi, kilidi tutan kodu bölüp kilitlenemez.
 pub struct SpinLock<T> {
     locked: AtomicBool,
     data: UnsafeCell<T>,
@@ -18,6 +22,8 @@ impl<T> SpinLock<T> {
     }
 
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        let irq_were_enabled = cpu::interrupts_enabled();
+        cpu::disable_interrupts();
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -25,7 +31,10 @@ impl<T> SpinLock<T> {
         {
             core::hint::spin_loop();
         }
-        SpinLockGuard { lock: self }
+        SpinLockGuard {
+            lock: self,
+            irq_were_enabled,
+        }
     }
 
     /// Kilidi sahibi bırakmadan açar. Yalnızca panic gibi, kilidi tutan kodun
@@ -37,6 +46,7 @@ impl<T> SpinLock<T> {
 
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
+    irq_were_enabled: bool,
 }
 
 impl<T> Deref for SpinLockGuard<'_, T> {
@@ -55,5 +65,8 @@ impl<T> DerefMut for SpinLockGuard<'_, T> {
 impl<T> Drop for SpinLockGuard<'_, T> {
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
+        if self.irq_were_enabled {
+            cpu::enable_interrupts();
+        }
     }
 }
