@@ -1,0 +1,209 @@
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use crate::ramfs::RamFs;
+use crate::sync::SpinLock;
+use crate::syscall::{EEXIST, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS};
+use crate::tarfs::TarFs;
+
+pub type Errno = i64;
+pub type InodeId = u64;
+
+const MAX_PATH_COMPONENT: usize = 255;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    File,
+    Dir,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Stat {
+    pub kind: Kind,
+    pub size: u64,
+}
+
+/// Her dosya sistemi türünün uygulaması gereken arayüz. İşlemler `i-node` numaralarıyla yapılır;
+/// yol çözümleme ve bağlama noktaları bu katmanın dışında (`resolve`) yürür.
+pub trait Filesystem: Send + Sync {
+    fn root(&self) -> InodeId;
+    fn lookup(&self, dir: InodeId, name: &str) -> Result<InodeId, Errno>;
+    fn stat(&self, inode: InodeId) -> Result<Stat, Errno>;
+    fn read(&self, inode: InodeId, offset: u64, buffer: &mut [u8]) -> Result<usize, Errno>;
+    fn readdir(&self, dir: InodeId, index: usize) -> Result<Option<String>, Errno>;
+
+    fn write(&self, _inode: InodeId, _offset: u64, _buffer: &[u8]) -> Result<usize, Errno> {
+        Err(EROFS)
+    }
+    fn create(&self, _dir: InodeId, _name: &str, _kind: Kind) -> Result<InodeId, Errno> {
+        Err(EROFS)
+    }
+    fn unlink(&self, _dir: InodeId, _name: &str) -> Result<(), Errno> {
+        Err(EROFS)
+    }
+    fn truncate(&self, _inode: InodeId) -> Result<(), Errno> {
+        Err(EROFS)
+    }
+}
+
+struct Mount {
+    components: Vec<String>,
+    fs: Arc<dyn Filesystem>,
+}
+
+static MOUNTS: SpinLock<Vec<Mount>> = SpinLock::new(Vec::new());
+
+/// `/` (RAM), `/bin` (initrd, salt okunur) bağlanır; `/tmp` RAM üzerinde yazılabilir bir dizindir.
+pub fn init() {
+    let root = Arc::new(RamFs::new());
+    let root_dir = root.root();
+    root.create(root_dir, "bin", Kind::Dir).expect("/bin olusturulamadi");
+    root.create(root_dir, "tmp", Kind::Dir).expect("/tmp olusturulamadi");
+    mount("/", root);
+    mount("/bin", Arc::new(TarFs::from_initrd()));
+}
+
+pub fn mount(path: &str, fs: Arc<dyn Filesystem>) {
+    let components = normalize(path).expect("gecersiz baglama yolu");
+    let mut mounts = MOUNTS.lock();
+    mounts.retain(|mount| mount.components != components);
+    mounts.push(Mount { components, fs });
+}
+
+/// "." ve ".." bileşenlerini ve çift eğik çizgileri sözcüksel olarak temizler.
+/// Yalnızca mutlak yollar kabul edilir.
+fn normalize(path: &str) -> Result<Vec<String>, Errno> {
+    if !path.starts_with('/') {
+        return Err(EINVAL);
+    }
+    let mut components: Vec<String> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                components.pop();
+            }
+            name => {
+                if name.len() > MAX_PATH_COMPONENT {
+                    return Err(ENAMETOOLONG);
+                }
+                components.push(name.to_string());
+            }
+        }
+    }
+    Ok(components)
+}
+
+/// En uzun eşleşen bağlama noktasını bulur ve kalan bileşenlerle birlikte döndürür.
+fn find_mount(components: &[String]) -> (Arc<dyn Filesystem>, usize) {
+    let mounts = MOUNTS.lock();
+    let mut best: Option<(&Mount, usize)> = None;
+    for mount in mounts.iter() {
+        let length = mount.components.len();
+        if length <= components.len() && components[..length] == mount.components[..] && best.is_none_or(|(_, best_length)| length >= best_length) {
+            best = Some((mount, length));
+        }
+    }
+    let (mount, length) = best.expect("kok dosya sistemi bagli degil");
+    (mount.fs.clone(), length)
+}
+
+pub struct Resolved {
+    pub fs: Arc<dyn Filesystem>,
+    pub inode: InodeId,
+}
+
+pub fn resolve(path: &str) -> Result<Resolved, Errno> {
+    let components = normalize(path)?;
+    walk(&components)
+}
+
+fn walk(components: &[String]) -> Result<Resolved, Errno> {
+    let (fs, skip) = find_mount(components);
+    let mut inode = fs.root();
+    for name in &components[skip..] {
+        if fs.stat(inode)?.kind != Kind::Dir {
+            return Err(ENOTDIR);
+        }
+        inode = fs.lookup(inode, name)?;
+    }
+    Ok(Resolved { fs, inode })
+}
+
+/// Yolun son bileşeninin ebeveyn dizinini çözer ve (ebeveyn, son isim) döndürür.
+fn resolve_parent(path: &str) -> Result<(Resolved, String), Errno> {
+    let mut components = normalize(path)?;
+    let name = components.pop().ok_or(EINVAL)?;
+    let parent = walk(&components)?;
+    if parent.fs.stat(parent.inode)?.kind != Kind::Dir {
+        return Err(ENOTDIR);
+    }
+    Ok((parent, name))
+}
+
+pub struct OpenOptions {
+    pub create: bool,
+    pub truncate: bool,
+    pub write: bool,
+}
+
+/// Dosyayı açar (gerekirse oluşturur). Dizin açılabilir ama yazma için açılamaz.
+pub fn open(path: &str, options: &OpenOptions) -> Result<Resolved, Errno> {
+    let resolved = match resolve(path) {
+        Ok(resolved) => resolved,
+        Err(ENOENT) if options.create => {
+            let (parent, name) = resolve_parent(path)?;
+            let inode = parent.fs.create(parent.inode, &name, Kind::File)?;
+            return Ok(Resolved { fs: parent.fs, inode });
+        }
+        Err(error) => return Err(error),
+    };
+    let stat = resolved.fs.stat(resolved.inode)?;
+    if stat.kind == Kind::Dir && options.write {
+        return Err(EISDIR);
+    }
+    if options.truncate && options.write && stat.kind == Kind::File {
+        resolved.fs.truncate(resolved.inode)?;
+    }
+    Ok(resolved)
+}
+
+pub fn mkdir(path: &str) -> Result<(), Errno> {
+    if resolve(path).is_ok() {
+        return Err(EEXIST);
+    }
+    let (parent, name) = resolve_parent(path)?;
+    parent.fs.create(parent.inode, &name, Kind::Dir)?;
+    Ok(())
+}
+
+pub fn unlink(path: &str) -> Result<(), Errno> {
+    let (parent, name) = resolve_parent(path)?;
+    parent.fs.unlink(parent.inode, &name)
+}
+
+pub fn stat(path: &str) -> Result<Stat, Errno> {
+    let resolved = resolve(path)?;
+    resolved.fs.stat(resolved.inode)
+}
+
+/// Dosyanın tamamını okur (program yüklemek için).
+pub fn read_file(path: &str) -> Result<Vec<u8>, Errno> {
+    let resolved = resolve(path)?;
+    let stat = resolved.fs.stat(resolved.inode)?;
+    if stat.kind != Kind::File {
+        return Err(EISDIR);
+    }
+    let mut data = alloc::vec![0u8; stat.size as usize];
+    let mut filled = 0;
+    while filled < data.len() {
+        let count = resolved.fs.read(resolved.inode, filled as u64, &mut data[filled..])?;
+        if count == 0 {
+            break;
+        }
+        filled += count;
+    }
+    data.truncate(filled);
+    Ok(data)
+}

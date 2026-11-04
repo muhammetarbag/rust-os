@@ -6,6 +6,7 @@ extern crate alloc;
 mod boot;
 mod cpu;
 mod elf;
+mod files;
 mod gdt;
 mod heap;
 mod idt;
@@ -16,12 +17,16 @@ mod pit;
 mod pmm;
 mod port;
 mod process;
+mod ramfs;
 mod schedtest;
 mod scheduler;
 mod serial;
 mod sync;
 mod syscall;
+mod sysfile;
+mod tarfs;
 mod usertest;
+mod vfs;
 mod vmm;
 
 use core::arch::asm;
@@ -56,6 +61,7 @@ pub extern "C" fn _start() -> ! {
     );
     memtest::run();
 
+    vfs::init();
     scheduler::init();
     cpu::enable_interrupts();
     while pit::ticks() < TIMER_HZ as u64 {

@@ -1,6 +1,6 @@
 use core::arch::{asm, global_asm};
 
-use crate::{cpu, gdt, process, scheduler};
+use crate::{cpu, gdt, process, scheduler, sysfile};
 
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
@@ -11,21 +11,41 @@ const RFLAGS_IF: u64 = 1 << 9;
 const RFLAGS_TF: u64 = 1 << 8;
 const RFLAGS_DF: u64 = 1 << 10;
 
-pub const SYS_WRITE: u64 = 0;
-pub const SYS_EXIT: u64 = 1;
-pub const SYS_GETPID: u64 = 2;
-pub const SYS_FORK: u64 = 3;
-pub const SYS_EXEC: u64 = 4;
-pub const SYS_WAIT: u64 = 5;
-pub const SYS_SLEEP: u64 = 6;
+// Numaralar Linux x86_64 ile aynıdır (ileride libc portu için); 400 ve üstü bu OS'a özgüdür.
+pub const SYS_READ: u64 = 0;
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_OPEN: u64 = 2;
+pub const SYS_CLOSE: u64 = 3;
+pub const SYS_STAT: u64 = 4;
+pub const SYS_FSTAT: u64 = 5;
+pub const SYS_LSEEK: u64 = 8;
+pub const SYS_DUP2: u64 = 33;
+pub const SYS_GETPID: u64 = 39;
+pub const SYS_FORK: u64 = 57;
+pub const SYS_EXECVE: u64 = 59;
+pub const SYS_EXIT: u64 = 60;
+pub const SYS_WAIT4: u64 = 61;
+pub const SYS_MKDIR: u64 = 83;
+pub const SYS_UNLINK: u64 = 87;
+pub const SYS_READDIR: u64 = 400;
+pub const SYS_SLEEP: u64 = 401;
 
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
 pub const ECHILD: i64 = -10;
 pub const ENOMEM: i64 = -12;
 pub const EFAULT: i64 = -14;
+pub const EEXIST: i64 = -17;
+pub const ENOTDIR: i64 = -20;
+pub const EISDIR: i64 = -21;
 pub const EINVAL: i64 = -22;
+pub const EMFILE: i64 = -24;
+pub const ENOSPC: i64 = -28;
+pub const ESPIPE: i64 = -29;
+pub const EROFS: i64 = -30;
+pub const ENAMETOOLONG: i64 = -36;
 pub const ENOSYS: i64 = -38;
+pub const ENOTEMPTY: i64 = -39;
 
 // SYSCALL yığını değiştirmez: kullanıcı rsp'sini kaydedip görevin kernel yığınına geçeriz.
 // Tek çekirdek ve giriş boyunca kesmeler kapalı olduğundan bu iki statik yeterlidir.
@@ -168,12 +188,22 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     // Giriş kesmeler kapalıyken yapılır; kernel yığınına geçtikten sonra güvenle açabiliriz.
     cpu::enable_interrupts();
     let result: i64 = match frame.rax {
-        SYS_WRITE => process::sys_write(frame.rdi, frame.rsi, frame.rdx),
+        SYS_READ => sysfile::sys_read(frame.rdi, frame.rsi, frame.rdx),
+        SYS_WRITE => sysfile::sys_write(frame.rdi, frame.rsi, frame.rdx),
+        SYS_OPEN => sysfile::sys_open(frame.rdi, frame.rsi),
+        SYS_CLOSE => sysfile::sys_close(frame.rdi),
+        SYS_STAT => sysfile::sys_stat(frame.rdi, frame.rsi),
+        SYS_FSTAT => sysfile::sys_fstat(frame.rdi, frame.rsi),
+        SYS_LSEEK => sysfile::sys_lseek(frame.rdi, frame.rsi, frame.rdx),
+        SYS_DUP2 => sysfile::sys_dup2(frame.rdi, frame.rsi),
+        SYS_MKDIR => sysfile::sys_mkdir(frame.rdi),
+        SYS_UNLINK => sysfile::sys_unlink(frame.rdi),
+        SYS_READDIR => sysfile::sys_readdir(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_EXIT => scheduler::exit_process(frame.rdi as i32),
         SYS_GETPID => scheduler::current_id() as i64,
         SYS_FORK => process::fork(frame),
-        SYS_EXEC => process::exec(frame, frame.rdi, frame.rsi),
-        SYS_WAIT => process::wait(frame.rdi),
+        SYS_EXECVE => process::exec(frame, frame.rdi),
+        SYS_WAIT4 => process::wait4(frame.rdi as i64, frame.rsi),
         SYS_SLEEP => {
             scheduler::sleep(frame.rdi);
             0

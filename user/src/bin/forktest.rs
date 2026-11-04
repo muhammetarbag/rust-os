@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use userland::{exec, exit, fork, getpid, println, wait};
+use userland::{exec, exit, fork, getpid, println, waitpid};
 
 static mut VALUE: u64 = 1;
 
@@ -21,19 +21,19 @@ pub extern "C" fn _start() -> ! {
         exit(7);
     }
 
-    let code = wait(child as u64);
+    let code = waitpid(child as u64);
     let value = unsafe { VALUE };
     println!("forktest: ebeveyn, cocuk {} cikis kodu {}, VALUE={}", child, code, value);
     if code != 7 || value != 1 {
         exit(2);
     }
-    if wait(0) >= 0 {
+    if waitpid(0) >= 0 {
         println!("forktest: beklenen ECHILD gelmedi");
         exit(3);
     }
 
-    println!("forktest: exec(hello)");
-    exec("hello");
+    println!("forktest: exec(/bin/hello)");
+    exec("/bin/hello");
     println!("forktest: exec basarisiz");
     exit(4)
 }

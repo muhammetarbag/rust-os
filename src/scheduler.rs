@@ -6,8 +6,12 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use alloc::sync::Arc;
+
+use crate::files::{FdTable, Handle};
 use crate::sync::SpinLock;
 use crate::syscall::{self, SyscallFrame};
+use crate::vfs::Errno;
 use crate::vmm::AddressSpace;
 use crate::{cpu, pit};
 
@@ -73,6 +77,7 @@ struct Task {
     aspace: Option<AddressSpace>,
     parent: Option<u64>,
     idle: bool,
+    fds: FdTable,
 }
 
 struct Scheduler {
@@ -135,6 +140,7 @@ pub fn init() {
             aspace: None,
             parent: None,
             idle: false,
+            fds: FdTable::with_console(),
         }));
     }
     spawn_thread(idle_loop, true);
@@ -168,12 +174,13 @@ fn spawn_thread(entry: fn(), idle: bool) -> u64 {
         aspace: None,
         parent: None,
         idle,
+        fds: FdTable::new(),
     })
 }
 
 /// Ring 3'te `frame` bağlamıyla başlayacak bir süreç görevi oluşturur. Görev ilk
 /// çalıştırıldığında `syscall_exit_path` hazırlanan çerçeveyi geri yükleyip `sysretq` yapar.
-pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame) -> u64 {
+pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame, fds: FdTable) -> u64 {
     let (stack, top) = alloc_stack();
     let frame_address = top - size_of::<SyscallFrame>() as u64;
     let rsp = frame_address - 7 * 8;
@@ -192,6 +199,7 @@ pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame
         aspace: Some(aspace),
         parent,
         idle: false,
+        fds,
     })
 }
 
@@ -219,6 +227,14 @@ pub fn exit() -> ! {
 /// çıkış kodunu ebeveyn için saklar ve ebeveyni uyandırır.
 pub fn exit_process(code: i32) -> ! {
     cpu::disable_interrupts();
+    // Açık dosyaları kilit dışında bırakıyoruz: bir nesnenin son referansı düşerken
+    // (ör. boru ucu) başka görevleri uyandırması gerekebilir.
+    let open_files = {
+        let mut scheduler = SCHEDULER.lock();
+        let index = scheduler.index_of(scheduler.current);
+        core::mem::take(&mut scheduler.tasks[index].fds)
+    };
+    drop(open_files);
     {
         let mut scheduler = SCHEDULER.lock();
         let me = scheduler.current;
@@ -319,6 +335,42 @@ pub fn sleep(ticks: u64) {
 
 pub fn current_id() -> u64 {
     SCHEDULER.lock().current
+}
+
+pub fn current_fd(fd: usize) -> Option<Arc<dyn Handle>> {
+    let scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].fds.get(fd)
+}
+
+pub fn fd_insert(handle: Arc<dyn Handle>) -> Result<usize, Errno> {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].fds.insert(handle)
+}
+
+/// Kapatılan nesne döndürülür; son referansın kilit dışında bırakılması çağırana ait.
+pub fn fd_close(fd: usize) -> Result<Arc<dyn Handle>, Errno> {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].fds.close(fd)
+}
+
+pub fn fd_dup2(old: usize, new: usize) -> Result<(), Errno> {
+    let replaced = {
+        let mut scheduler = SCHEDULER.lock();
+        let index = scheduler.index_of(scheduler.current);
+        scheduler.tasks[index].fds.dup2(old, new)?
+    };
+    drop(replaced);
+    Ok(())
+}
+
+/// `fork` için: çağıran sürecin tanımlayıcı tablosunun kopyası (nesneler paylaşılır).
+pub fn current_fds() -> FdTable {
+    let scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].fds.clone()
 }
 
 pub fn current_aspace() -> Option<AddressSpace> {
