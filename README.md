@@ -13,6 +13,7 @@ Kalıcı disk de var: virtio-blk + ext2, `/data` altında; `target/disk.img` yen
 Çıktı hem seri porta hem ekrandaki yazı konsoluna (framebuffer) gider; giriş seri terminalden ya da PS/2 klavyeden.
 `python3 -I tools/screenshot.py "ls /bin"` ekran görüntüsü alır (`target/screen.png`).
 Ctrl-C çalışan komutu durdurur (süreç grupları ve sinyaller; kullanıcı sinyal işleyicileri henüz yok).
+Kabukta arka plan işleri var: `sleep 10 &`, `jobs`, `fg`.
 Henüz yok: ağ, kullanıcı sinyal işleyicileri, çok çekirdek.
 
 ## Çalıştırma
@@ -38,6 +39,7 @@ python3 -I tests/shell_test.py   # kabuk, borular, yönlendirme, C programları
 python3 -I tests/tcc_test.py     # OS içinde tcc ile derleme (musl ve tcc kurulu olmalı)
 python3 -I tests/disk_test.py    # kalıcı disk: iki açılış, host'ta e2fsck/debugfs (diski sıfırlar)
 python3 -I tests/signal_test.py  # Ctrl-C ve sinyaller
+python3 -I tests/jobs_test.py    # arka plan işleri, /dev/null
 ```
 
 ## Dizin yapısı

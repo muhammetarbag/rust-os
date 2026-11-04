@@ -21,6 +21,7 @@ const MAX_PATH: usize = 256;
 const MAX_ARGS: usize = 32;
 const MAX_ARG_BYTES: usize = 8 * 1024;
 const E2BIG: i64 = -7;
+const WNOHANG: u64 = 1;
 
 #[derive(Debug)]
 pub enum SpawnError {
@@ -273,10 +274,16 @@ pub fn exec(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64) -> i64 {
 
 /// Linux `wait4(pid, status, 0)` benzeri: `pid <= 0` ise herhangi bir çocuk. Bittiğinde çocuğun
 /// pid'ini döndürür, `status_ptr` boş değilse çıkış durumunu (`kod << 8`) oraya yazar.
-pub fn wait4(pid: i64, status_ptr: u64) -> i64 {
+pub fn wait4(pid: i64, status_ptr: u64, options: u64) -> i64 {
     let target = if pid > 0 { Some(pid as u64) } else { None };
-    match scheduler::wait(target) {
-        Ok((child, code)) => {
+    let outcome = if options & WNOHANG != 0 {
+        scheduler::try_wait(target)
+    } else {
+        scheduler::wait(target).map(Some)
+    };
+    match outcome {
+        Ok(None) => 0, // WNOHANG: çocuk var ama henüz bitmedi
+        Ok(Some((child, code))) => {
             if status_ptr != 0 {
                 let status = ((code & 0xFF) << 8) as u32;
                 if copy_to_user(status_ptr, &status.to_le_bytes()).is_none() {

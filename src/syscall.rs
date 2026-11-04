@@ -223,7 +223,7 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_GETPID => scheduler::current_id() as i64,
         SYS_FORK => process::fork(frame),
         SYS_EXECVE => process::exec(frame, frame.rdi, frame.rsi),
-        SYS_WAIT4 => process::wait4(frame.rdi as i64, frame.rsi),
+        SYS_WAIT4 => process::wait4(frame.rdi as i64, frame.rsi, frame.rdx),
         SYS_SLEEP => {
             scheduler::sleep(frame.rdi);
             0

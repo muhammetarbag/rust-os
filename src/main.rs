@@ -6,6 +6,7 @@ extern crate alloc;
 mod blockdev;
 mod boot;
 mod cpu;
+mod devfs;
 mod elf;
 mod ext2;
 mod fbcon;

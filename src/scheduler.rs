@@ -333,6 +333,15 @@ pub fn exit_process(code: i32) -> ! {
 /// Bir çocuk sürecin bitmesini bekler. `target` verilmezse herhangi bir çocuk olur.
 /// Döndürdüğü (pid, çıkış kodu); çocuk bundan sonra serbest bırakılır.
 pub fn wait(target: Option<u64>) -> Result<(u64, i32), WaitError> {
+    wait_inner(target, true).map(|finished| finished.expect("bloklayan wait sonuc vermeliydi"))
+}
+
+/// `wait`'in bloklamayan hali (WNOHANG): bitmiş çocuk yoksa ama çalışan çocuk varsa `Ok(None)`.
+pub fn try_wait(target: Option<u64>) -> Result<Option<(u64, i32)>, WaitError> {
+    wait_inner(target, false)
+}
+
+fn wait_inner(target: Option<u64>, block: bool) -> Result<Option<(u64, i32)>, WaitError> {
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::disable_interrupts();
     let result = loop {
@@ -354,10 +363,13 @@ pub fn wait(target: Option<u64>) -> Result<(u64, i32), WaitError> {
                 let pid = scheduler.tasks[index].id;
                 scheduler.tasks[index].state = State::Dead;
                 scheduler.tasks[index].parent = None;
-                break Ok((pid, code));
+                break Ok(Some((pid, code)));
             }
             if !has_child {
                 break Err(WaitError::NoSuchChild);
+            }
+            if !block {
+                break Ok(None);
             }
             let index = scheduler.index_of(me);
             if scheduler.tasks[index].pending_signal != 0 {

@@ -3,6 +3,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::blockdev;
+use crate::devfs::DevFs;
 use crate::ext2::Ext2;
 use crate::println;
 use crate::ramfs::RamFs;
@@ -66,6 +67,7 @@ static MOUNTS: SpinLock<Vec<Mount>> = SpinLock::new(Vec::new());
 pub fn init() {
     mount("/", Arc::new(TarFs::from_initrd()));
     mount("/tmp", Arc::new(RamFs::new()));
+    mount("/dev", Arc::new(DevFs));
     if blockdev::capacity_sectors().is_some() {
         match Ext2::mount() {
             Ok(fs) => mount("/data", Arc::new(fs)),

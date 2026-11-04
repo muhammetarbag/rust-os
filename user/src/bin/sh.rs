@@ -5,12 +5,16 @@
 //! boru (`a | b | c`), yönlendirme (`< dosya`, `> dosya`, `>> dosya`) ve yerleşik `cd`, `exit`, `help`.
 //! Bellek ayırıcı olmadığından her şey sabit boyutlu dizilerle yapılır.
 
-use userland::{O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, chdir, close, dup2, entry, exec, exit, fork, getcwd, open, pipe, print, println, read, setpgid, tcsetpgrp, waitpid};
+use userland::{
+    O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, chdir, close, dup2, entry, exec, exit, fork, getcwd, open, pipe, print, println, read, setpgid, tcsetpgrp, waitpid, waitpid_nohang,
+};
 
 const MAX_LINE: usize = 512;
 const MAX_TOKENS: usize = 64;
 const MAX_STAGES: usize = 4;
 const MAX_ARGV: usize = 16;
+const MAX_JOBS: usize = 8;
+const JOB_TEXT: usize = 48;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -19,6 +23,40 @@ enum Kind {
     Input,
     Output,
     Append,
+    Background,
+}
+
+/// Arka planda çalışan bir boru hattı.
+#[derive(Clone, Copy)]
+struct Job {
+    active: bool,
+    number: u32,
+    group: u64,
+    pids: [u64; MAX_STAGES],
+    finished: [bool; MAX_STAGES],
+    count: usize,
+    /// Son aşamanın çıkış kodu (boru hattının kodu).
+    last_code: i64,
+    text: [u8; JOB_TEXT],
+    text_length: usize,
+}
+
+impl Job {
+    const EMPTY: Self = Self {
+        active: false,
+        number: 0,
+        group: 0,
+        pids: [0; MAX_STAGES],
+        finished: [false; MAX_STAGES],
+        count: 0,
+        last_code: 0,
+        text: [0; JOB_TEXT],
+        text_length: 0,
+    };
+
+    fn text(&self) -> &str {
+        core::str::from_utf8(&self.text[..self.text_length]).unwrap_or("?")
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +85,7 @@ impl<'a> Stage<'a> {
 }
 
 fn is_operator(byte: u8) -> bool {
-    matches!(byte, b'|' | b'<' | b'>')
+    matches!(byte, b'|' | b'<' | b'>' | b'&')
 }
 
 /// Satırı sözcüklere ve işleçlere böler. Sözcükler satırdaki aralıklarla temsil edilir.
@@ -66,6 +104,7 @@ fn tokenize(line: &[u8], tokens: &mut [Token; MAX_TOKENS]) -> Result<usize, &'st
         if is_operator(byte) {
             let (kind, length) = match byte {
                 b'|' => (Kind::Pipe, 1),
+                b'&' => (Kind::Background, 1),
                 b'<' => (Kind::Input, 1),
                 _ if line.get(index + 1) == Some(&b'>') => (Kind::Append, 2),
                 _ => (Kind::Output, 1),
@@ -85,14 +124,21 @@ fn tokenize(line: &[u8], tokens: &mut [Token; MAX_TOKENS]) -> Result<usize, &'st
     Ok(count)
 }
 
-/// Sözcük ve işleçleri boru hattı aşamalarına dönüştürür.
-fn parse<'a>(line: &'a [u8], tokens: &[Token], stages: &mut [Stage<'a>; MAX_STAGES]) -> Result<usize, &'static str> {
+/// Sözcük ve işleçleri boru hattı aşamalarına dönüştürür. Dönen: (aşama sayısı, arka planda mı).
+fn parse<'a>(line: &'a [u8], tokens: &[Token], stages: &mut [Stage<'a>; MAX_STAGES]) -> Result<(usize, bool), &'static str> {
     let mut stage_count = 1;
     let mut pending: Option<Kind> = None;
-    for token in tokens {
+    let mut background = false;
+    for (position, token) in tokens.iter().enumerate() {
         let text = core::str::from_utf8(&line[token.start..token.end]).map_err(|_| "gecersiz karakter")?;
         let stage = &mut stages[stage_count - 1];
         match token.kind {
+            Kind::Background => {
+                if position + 1 != tokens.len() || pending.is_some() {
+                    return Err("sozdizimi hatasi: & yalnizca satir sonunda olabilir");
+                }
+                background = true;
+            }
             Kind::Word => match pending.take() {
                 Some(Kind::Input) => stage.input = Some(text),
                 Some(Kind::Output) => stage.output = Some((text, false)),
@@ -123,9 +169,9 @@ fn parse<'a>(line: &'a [u8], tokens: &[Token], stages: &mut [Stage<'a>; MAX_STAG
         }
     }
     if pending.is_some() || stages[stage_count - 1].argc == 0 {
-        return Err(if stage_count > 1 || pending.is_some() { "sozdizimi hatasi: eksik komut" } else { "" });
+        return Err(if stage_count > 1 || pending.is_some() || background { "sozdizimi hatasi: eksik komut" } else { "" });
     }
-    Ok(stage_count)
+    Ok((stage_count, background))
 }
 
 /// Komut adında `/` yoksa `/bin/` altında aranır.
@@ -138,10 +184,17 @@ fn command_path<'a>(name: &'a str, buffer: &'a mut [u8; 128]) -> &'a str {
     core::str::from_utf8(&buffer[..5 + name.len()]).unwrap_or(name)
 }
 
-fn run_child(stage: &Stage, previous_read: i32, pipe_fds: [i32; 2], last: bool) -> ! {
+fn run_child(stage: &Stage, previous_read: i32, pipe_fds: [i32; 2], last: bool, detach_input: bool) -> ! {
     if previous_read >= 0 {
         dup2(previous_read as u64, 0);
         close(previous_read as u64);
+    } else if detach_input && stage.input.is_none() {
+        // Arka plan işi terminal girişini kapmasın: stdin /dev/null olur.
+        let fd = open("/dev/null", O_RDONLY);
+        if fd >= 0 {
+            dup2(fd as u64, 0);
+            close(fd as u64);
+        }
     }
     if !last {
         dup2(pipe_fds[1] as u64, 1);
@@ -173,7 +226,8 @@ fn run_child(stage: &Stage, previous_read: i32, pipe_fds: [i32; 2], last: bool) 
     exit(127)
 }
 
-fn run_pipeline(stages: &[Stage]) {
+/// Boru hattını başlatır. Dönen: (süreç grubu, süreç kimlikleri, başlatılan sayısı).
+fn launch(stages: &[Stage], background: bool) -> (u64, [u64; MAX_STAGES], usize) {
     let mut pids = [0u64; MAX_STAGES];
     let mut launched = 0;
     let mut previous_read: i32 = -1;
@@ -194,7 +248,7 @@ fn run_pipeline(stages: &[Stage]) {
         }
         if pid == 0 {
             setpgid(0, group);
-            run_child(stage, previous_read, pipe_fds, last);
+            run_child(stage, previous_read, pipe_fds, last, background && index == 0);
         }
         if launched == 0 {
             group = pid as u64;
@@ -216,17 +270,60 @@ fn run_pipeline(stages: &[Stage]) {
     if previous_read >= 0 {
         close(previous_read as u64);
     }
+    (group, pids, launched)
+}
 
-    if launched > 0 {
-        tcsetpgrp(group); // komut çalışırken Ctrl-C bu gruba gider
-    }
-    for &pid in &pids[..launched] {
+/// Ön plana alınan boru hattını bekler: Ctrl-C bu gruba gider, bitince terminal yeniden kabuğa döner.
+fn wait_foreground(group: u64, pids: &[u64], finished: &[bool]) {
+    tcsetpgrp(group);
+    for (index, &pid) in pids.iter().enumerate() {
+        if finished[index] {
+            continue;
+        }
         let code = waitpid(pid);
         if code > 0 {
             println!("[cikis kodu {}]", code);
         }
     }
     tcsetpgrp(0); // istem beklerken Ctrl-C yalnızca satırı iptal eder, kabuğu öldürmez
+}
+
+/// Bitmiş arka plan işlerini toplar ve bildirir (her istemden önce çağrılır).
+fn reap_jobs(jobs: &mut [Job; MAX_JOBS]) {
+    for job in jobs.iter_mut().filter(|job| job.active) {
+        for index in 0..job.count {
+            if job.finished[index] {
+                continue;
+            }
+            if let Some(code) = waitpid_nohang(job.pids[index]) {
+                job.finished[index] = true;
+                if index + 1 == job.count {
+                    job.last_code = code;
+                }
+            }
+        }
+        if job.finished[..job.count].iter().all(|&done| done) {
+            if job.last_code == 0 {
+                println!("[{}] Bitti   {}", job.number, job.text());
+            } else {
+                println!("[{}] Bitti (cikis kodu {})   {}", job.number, job.last_code, job.text());
+            }
+            job.active = false;
+        }
+    }
+}
+
+/// `fg [numara]`: işi ön plana alıp bitmesini bekler. Numara yoksa en son iş.
+fn foreground_job(jobs: &mut [Job; MAX_JOBS], wanted: Option<u32>) {
+    let found = jobs.iter_mut().filter(|job| job.active && wanted.is_none_or(|number| number == job.number)).max_by_key(|job| job.number);
+    let Some(job) = found else {
+        println!("sh: fg: boyle bir is yok");
+        return;
+    };
+    println!("{}", job.text());
+    let (group, pids, finished, count) = (job.group, job.pids, job.finished, job.count);
+    wait_foreground(group, &pids[..count], &finished[..count]);
+    job.active = false;
 }
 
 fn parse_number(text: &str) -> i32 {
@@ -243,7 +340,10 @@ fn print_prompt() {
 fn main(_args: &[&str]) -> i32 {
     println!("RustOS kabugu. Komutlar icin: help");
     let mut line = [0u8; MAX_LINE];
+    let mut jobs = [Job::EMPTY; MAX_JOBS];
+    let mut next_job = 1u32;
     loop {
+        reap_jobs(&mut jobs);
         print_prompt();
         let count = read(0, &mut line);
         if count <= 0 {
@@ -268,8 +368,8 @@ fn main(_args: &[&str]) -> i32 {
             continue;
         }
         let mut stages = [Stage::EMPTY; MAX_STAGES];
-        let stage_count = match parse(input, &tokens[..token_count], &mut stages) {
-            Ok(count) => count,
+        let (stage_count, background) = match parse(input, &tokens[..token_count], &mut stages) {
+            Ok(parsed) => parsed,
             Err("") => continue,
             Err(message) => {
                 println!("sh: {}", message);
@@ -277,9 +377,20 @@ fn main(_args: &[&str]) -> i32 {
             }
         };
 
-        if stage_count == 1 {
+        if stage_count == 1 && !background {
             let stage = &stages[0];
             match stage.argv[0] {
+                "jobs" => {
+                    for job in jobs.iter().filter(|job| job.active) {
+                        println!("[{}] {} Calisiyor   {}", job.number, job.group, job.text());
+                    }
+                    continue;
+                }
+                "fg" => {
+                    let wanted = if stage.argc > 1 { Some(parse_number(stage.argv[1]) as u32) } else { None };
+                    foreground_job(&mut jobs, wanted);
+                    continue;
+                }
                 "exit" => return stage.argv.get(1).filter(|_| stage.argc > 1).map_or(0, |code| parse_number(code)),
                 "cd" => {
                     let target = if stage.argc > 1 { stage.argv[1] } else { "/" };
@@ -290,15 +401,47 @@ fn main(_args: &[&str]) -> i32 {
                     continue;
                 }
                 "help" => {
-                    println!("yerlesik: cd [dizin], exit [kod], help");
-                    println!("programlar /bin altinda: ls cat echo mkdir rm pwd wc grep (ve test programlari)");
-                    println!("boru: a | b   yonlendirme: < dosya, > dosya, >> dosya");
+                    println!("yerlesik: cd [dizin], exit [kod], jobs, fg [numara], help");
+                    println!("programlar /bin altinda: ls cat echo mkdir rm pwd wc grep sleep kill (ve test programlari)");
+                    println!("boru: a | b   yonlendirme: < dosya, > dosya, >> dosya   arka plan: komut &");
                     continue;
                 }
                 _ => {}
             }
         }
-        run_pipeline(&stages[..stage_count]);
+
+        let (group, pids, launched) = launch(&stages[..stage_count], background);
+        if launched == 0 {
+            continue;
+        }
+        if !background {
+            wait_foreground(group, &pids[..launched], &[false; MAX_STAGES][..launched]);
+            continue;
+        }
+        match jobs.iter_mut().find(|job| !job.active) {
+            Some(job) => {
+                let mut text = [0u8; JOB_TEXT];
+                let text_length = input.len().min(JOB_TEXT);
+                text[..text_length].copy_from_slice(&input[..text_length]);
+                *job = Job {
+                    active: true,
+                    number: next_job,
+                    group,
+                    pids,
+                    finished: [false; MAX_STAGES],
+                    count: launched,
+                    last_code: 0,
+                    text,
+                    text_length,
+                };
+                println!("[{}] {}", next_job, pids[0]);
+                next_job += 1;
+            }
+            None => {
+                println!("sh: cok fazla arka plan isi; bu is ikinci plana alinamadi, bekleniyor");
+                wait_foreground(group, &pids[..launched], &[false; MAX_STAGES][..launched]);
+            }
+        }
     }
 }
 

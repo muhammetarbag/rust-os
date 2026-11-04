@@ -16,7 +16,7 @@ USER_OUT=user/target/x86_64-unknown-none/release
 # Kök dosya sistemi: /bin (programlar), /usr (C başlıkları, kütüphaneler), /tmp (boş; RAM dosya sistemi bağlanır)
 ROOTFS=target/rootfs
 rm -rf "$ROOTFS"
-mkdir -p "$ROOTFS/bin" "$ROOTFS/tmp" "$ROOTFS/data" "$ROOTFS/usr/share/src"
+mkdir -p "$ROOTFS/bin" "$ROOTFS/tmp" "$ROOTFS/data" "$ROOTFS/dev" "$ROOTFS/usr/share/src"
 
 for source in user/src/bin/*.rs; do
     name=$(basename "$source" .rs)

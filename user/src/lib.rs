@@ -240,6 +240,20 @@ pub fn waitpid(pid: u64) -> i64 {
     if result < 0 { result } else { ((status >> 8) & 0xFF) as i64 }
 }
 
+/// Bloklamadan çocuğu denetler: hâlâ çalışıyorsa `None`; bittiyse (ya da artık çocuk değilse) çıkış kodu.
+pub fn waitpid_nohang(pid: u64) -> Option<i64> {
+    const WNOHANG: u64 = 1;
+    let mut status = 0i32;
+    let result = syscall(SYS_WAIT4, pid, &mut status as *mut i32 as u64, WNOHANG);
+    if result == 0 {
+        None
+    } else if result < 0 {
+        Some(0)
+    } else {
+        Some(((status >> 8) & 0xFF) as i64)
+    }
+}
+
 /// Sinyal gönderir (pid > 0: o süreç, 0: kendi grubu, < -1: o grup). Sinyal 0 yalnızca var mı diye bakar.
 pub fn kill(pid: i64, signal: i64) -> i64 {
     syscall(SYS_KILL, pid as u64, signal as u64, 0)
