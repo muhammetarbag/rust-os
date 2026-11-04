@@ -8,9 +8,10 @@ const BLOCK: usize = 512;
 pub struct TarEntry {
     pub name: String,
     pub data: &'static [u8],
+    pub is_dir: bool,
 }
 
-/// Limine'in yüklediği initrd.tar (ustar) içindeki düz dosyaları listeler.
+/// Limine'in yüklediği initrd.tar (ustar) içindeki dosya ve dizin girişlerini listeler.
 pub fn entries() -> Vec<TarEntry> {
     let mut entries = Vec::new();
     let Some(tar) = boot::initrd() else {
@@ -31,10 +32,12 @@ pub fn entries() -> Vec<TarEntry> {
             break;
         };
         let name = field_str(&header[0..100]).trim_start_matches("./").trim_start_matches('/');
-        if (kind == b'0' || kind == 0) && !name.is_empty() {
+        let is_regular = kind == b'0' || kind == 0;
+        if (is_regular || kind == b'5') && !name.is_empty() {
             entries.push(TarEntry {
                 name: name.to_string(),
                 data: &tar[data_start..data_end],
+                is_dir: kind == b'5',
             });
         }
         offset = data_start + size.div_ceil(BLOCK) * BLOCK;

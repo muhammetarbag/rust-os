@@ -36,10 +36,19 @@ fn u64_at(image: &[u8], offset: usize) -> Result<u64, ElfError> {
     Ok(u64::from_le_bytes(read(image, offset)?))
 }
 
-/// ET_EXEC bir x86_64 ELF'i `aspace` içine yükler ve (giriş noktası, sayfa hizalı imaj sonu) döndürür.
-/// İmaj sonu, `brk` yığınının başlangıcıdır. Hata durumunda `aspace` kısmen dolu kalabilir;
+/// Yüklenmiş bir programın başlangıç bilgileri.
+pub struct Loaded {
+    pub entry: u64,
+    /// Sayfa hizalı imaj sonu; `brk` yığınının başlangıcı.
+    pub image_end: u64,
+    /// Program başlıklarının bellekteki adresi (`AT_PHDR`); bellekte yoksa 0.
+    pub phdr: u64,
+    pub phnum: u64,
+}
+
+/// ET_EXEC bir x86_64 ELF'i `aspace` içine yükler. Hata durumunda `aspace` kısmen dolu kalabilir;
 /// çağıran `destroy` etmelidir.
-pub fn load(aspace: &AddressSpace, image: &[u8]) -> Result<(u64, u64), ElfError> {
+pub fn load(aspace: &AddressSpace, image: &[u8]) -> Result<Loaded, ElfError> {
     if image.get(0..4) != Some(b"\x7fELF") || image.get(4) != Some(&2) || image.get(5) != Some(&1) {
         return Err(ElfError::Malformed);
     }
@@ -58,6 +67,7 @@ pub fn load(aspace: &AddressSpace, image: &[u8]) -> Result<(u64, u64), ElfError>
     }
 
     let mut image_end = 0;
+    let mut phdr = 0;
     for index in 0..phnum {
         let header = phoff + index * phentsize;
         if u32_at(image, header)? != PT_LOAD {
@@ -70,8 +80,16 @@ pub fn load(aspace: &AddressSpace, image: &[u8]) -> Result<(u64, u64), ElfError>
         let memsz = u64_at(image, header + 40)?;
         load_segment(aspace, image, flags, offset, vaddr, filesz, memsz)?;
         image_end = image_end.max(vaddr + memsz);
+        if phdr == 0 && phoff >= offset && phoff + phnum * phentsize <= offset + filesz {
+            phdr = vaddr + (phoff - offset) as u64;
+        }
     }
-    Ok((entry, (image_end + pmm::FRAME_SIZE - 1) & !(pmm::FRAME_SIZE - 1)))
+    Ok(Loaded {
+        entry,
+        image_end: (image_end + pmm::FRAME_SIZE - 1) & !(pmm::FRAME_SIZE - 1),
+        phdr,
+        phnum: phnum as u64,
+    })
 }
 
 fn load_segment(aspace: &AddressSpace, image: &[u8], flags: u32, offset: usize, vaddr: u64, filesz: usize, memsz: u64) -> Result<(), ElfError> {
@@ -93,9 +111,23 @@ fn load_segment(aspace: &AddressSpace, image: &[u8], flags: u32, offset: usize, 
     let first_page = vaddr & !(pmm::FRAME_SIZE - 1);
     let mut page = first_page;
     while page < end {
-        let frame = pmm::alloc_frame().ok_or(ElfError::OutOfMemory)?;
-        let frame_ptr = boot::phys_to_virt(frame);
-        unsafe { core::ptr::write_bytes(frame_ptr, 0, pmm::FRAME_SIZE as usize) };
+        // Bazı bağlayıcılar (ör. tcc) ardışık segmentleri aynı sayfaya yerleştirir: sayfa daha önce
+        // başka bir segmentle eşlendiyse aynı çerçeveyi kullanır, bayrakları birleştiririz.
+        let (frame, reused) = match aspace.lookup(page) {
+            Some((phys, existing)) => {
+                let mut merged = page_flags | (existing & vmm::WRITABLE);
+                if existing & vmm::NO_EXECUTE == 0 {
+                    merged &= !vmm::NO_EXECUTE;
+                }
+                aspace.set_flags(page, merged).map_err(|_| ElfError::Malformed)?;
+                (phys & !(pmm::FRAME_SIZE - 1), true)
+            }
+            None => {
+                let frame = pmm::alloc_frame().ok_or(ElfError::OutOfMemory)?;
+                unsafe { core::ptr::write_bytes(boot::phys_to_virt(frame), 0, pmm::FRAME_SIZE as usize) };
+                (frame, false)
+            }
+        };
 
         // Bu sayfanın kapsadığı [vaddr, vaddr + filesz) dilimini dosyadan kopyala.
         let copy_start = page.max(vaddr);
@@ -103,16 +135,18 @@ fn load_segment(aspace: &AddressSpace, image: &[u8], flags: u32, offset: usize, 
         if copy_start < copy_end {
             let source = &file_data[(copy_start - vaddr) as usize..(copy_end - vaddr) as usize];
             unsafe {
-                core::ptr::copy_nonoverlapping(source.as_ptr(), frame_ptr.add((copy_start - page) as usize), source.len());
+                core::ptr::copy_nonoverlapping(source.as_ptr(), boot::phys_to_virt(frame).add((copy_start - page) as usize), source.len());
             }
         }
 
-        if let Err(error) = aspace.map(page, frame, page_flags) {
-            pmm::free_frame(frame);
-            return Err(match error {
-                vmm::MapError::OutOfMemory => ElfError::OutOfMemory,
-                _ => ElfError::Malformed,
-            });
+        if !reused {
+            if let Err(error) = aspace.map(page, frame, page_flags) {
+                pmm::free_frame(frame);
+                return Err(match error {
+                    vmm::MapError::OutOfMemory => ElfError::OutOfMemory,
+                    _ => ElfError::Malformed,
+                });
+            }
         }
         page += pmm::FRAME_SIZE;
     }

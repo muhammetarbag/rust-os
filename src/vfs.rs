@@ -58,14 +58,11 @@ struct Mount {
 
 static MOUNTS: SpinLock<Vec<Mount>> = SpinLock::new(Vec::new());
 
-/// `/` (RAM), `/bin` (initrd, salt okunur) bağlanır; `/tmp` RAM üzerinde yazılabilir bir dizindir.
+/// Kök (`/`) initrd'nin salt okunur, hiyerarşik görünümüdür (`/bin`, `/usr`...); `/tmp` RAM üzerinde
+/// yazılabilir bir dosya sistemidir.
 pub fn init() {
-    let root = Arc::new(RamFs::new());
-    let root_dir = root.root();
-    root.create(root_dir, "bin", Kind::Dir).expect("/bin olusturulamadi");
-    root.create(root_dir, "tmp", Kind::Dir).expect("/tmp olusturulamadi");
-    mount("/", root);
-    mount("/bin", Arc::new(TarFs::from_initrd()));
+    mount("/", Arc::new(TarFs::from_initrd()));
+    mount("/tmp", Arc::new(RamFs::new()));
 }
 
 pub fn mount(path: &str, fs: Arc<dyn Filesystem>) {

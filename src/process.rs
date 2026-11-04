@@ -11,8 +11,12 @@ use crate::{boot, cpu, pit, pmm, println, scheduler, vfs};
 const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
 const USER_STACK_PAGES: u64 = 64;
 const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
 const AT_PAGESZ: u64 = 6;
 const AT_RANDOM: u64 = 25;
+const PHDR_ENTRY_SIZE: u64 = 56;
 const MAX_PATH: usize = 256;
 const MAX_ARGS: usize = 32;
 const MAX_ARG_BYTES: usize = 8 * 1024;
@@ -42,9 +46,9 @@ fn map_user_stack(aspace: &AddressSpace) -> Result<(), SpawnError> {
 }
 
 /// Yeni sürecin yığınını SysV başlangıç düzeniyle doldurur: en üstte 16 rastgele bayt ve argüman
-/// dizgeleri, altında `argc`, `argv[]`, NULL, `envp` (boş), NULL, `auxv` (AT_PAGESZ, AT_RANDOM, AT_NULL)
-/// ve `rsp` 16'ya hizalı olarak argc'yi gösterir.
-fn setup_stack(aspace: &AddressSpace, args: &[&str]) -> Result<u64, SpawnError> {
+/// dizgeleri, altında `argc`, `argv[]`, NULL, `envp` (boş), NULL, `auxv` (AT_PHDR, AT_PHENT, AT_PHNUM,
+/// AT_PAGESZ, AT_RANDOM, AT_NULL) ve `rsp` 16'ya hizalı olarak argc'yi gösterir.
+fn setup_stack(aspace: &AddressSpace, args: &[&str], loaded: &elf::Loaded) -> Result<u64, SpawnError> {
     // libc'nin yığın koruyucusu için tohum. Güvenlik amaçlı değil: yalnızca zamanlayıcı sayacından türer.
     let mut seed = pit::ticks().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
     let mut random = [0u8; 16];
@@ -70,6 +74,9 @@ fn setup_stack(aspace: &AddressSpace, args: &[&str]) -> Result<u64, SpawnError> 
     let mut words = alloc::vec![args.len() as u64];
     words.extend(addresses);
     words.extend([0, 0]); // argv sonu, envp sonu
+    if loaded.phdr != 0 {
+        words.extend([AT_PHDR, loaded.phdr, AT_PHENT, PHDR_ENTRY_SIZE, AT_PHNUM, loaded.phnum]);
+    }
     words.extend([AT_PAGESZ, pmm::FRAME_SIZE, AT_RANDOM, random_address, AT_NULL, 0]);
     let stack_pointer = (cursor - words.len() as u64 * 8) & !0xF;
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
@@ -90,13 +97,13 @@ fn build_image(path: &str, args: &[&str]) -> Result<Image, SpawnError> {
     let image = vfs::read_file(path).map_err(SpawnError::Fs)?;
     let aspace = AddressSpace::new().map_err(|_| SpawnError::OutOfMemory)?;
     let result = (|| {
-        let (entry, brk_start) = elf::load(&aspace, &image).map_err(|error| match error {
+        let loaded = elf::load(&aspace, &image).map_err(|error| match error {
             ElfError::OutOfMemory => SpawnError::OutOfMemory,
             other => SpawnError::BadImage(other),
         })?;
         map_user_stack(&aspace)?;
-        let stack_pointer = setup_stack(&aspace, args)?;
-        Ok((entry, stack_pointer, brk_start))
+        let stack_pointer = setup_stack(&aspace, args, &loaded)?;
+        Ok((loaded.entry, stack_pointer, loaded.image_end))
     })();
     match result {
         Ok((entry, stack_pointer, brk_start)) => Ok(Image {

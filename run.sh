@@ -1,32 +1,48 @@
 #!/usr/bin/env bash
-# Kernel ve kullanıcı programlarını derler, initrd.tar'ı hazırlar, Limine ile UEFI bir FAT
-# dizini kurar ve QEMU'da çalıştırır.
+# Kernel ve kullanıcı programlarını derler, kök dosya sistemini (initrd.tar) hazırlar, Limine ile
+# UEFI bir FAT dizini kurar ve QEMU'da çalıştırır.
 # Kullanım: ./run.sh          -> QEMU açar (seri çıktı terminalde)
 #           ./run.sh debug    -> GDB için :1234'te bekler
+# İsteğe bağlı: ./tools/build-musl.sh (C programları), ./tools/build-tcc.sh (OS içinde derleyici).
 set -euo pipefail
 cd "$(dirname "$0")"
-ROOT=$(pwd)
 
 cargo build
 KERNEL=target/x86_64-unknown-none/debug/kernel
 
 (cd user && cargo build --release)
 USER_OUT=user/target/x86_64-unknown-none/release
-PROGRAMS=$(cd user/src/bin && ls *.rs | sed 's/\.rs$//' | tr '\n' ' ')
 
-# C programları (user/c/*.c), musl kuruluysa (./tools/build-musl.sh) statik derlenip initrd'ye "c-<ad>" olarak girer.
-C_OUT=target/cbin
-rm -rf "$C_OUT"
-mkdir -p "$C_OUT"
-C_PROGRAMS=""
-if [ -x third_party/musl/bin/musl-gcc ]; then
+# Kök dosya sistemi: /bin (programlar), /usr (C başlıkları, kütüphaneler), /tmp (boş; RAM dosya sistemi bağlanır)
+ROOTFS=target/rootfs
+rm -rf "$ROOTFS"
+mkdir -p "$ROOTFS/bin" "$ROOTFS/tmp" "$ROOTFS/usr/share/src"
+
+for source in user/src/bin/*.rs; do
+    name=$(basename "$source" .rs)
+    cp "$USER_OUT/$name" "$ROOTFS/bin/$name"
+done
+
+MUSL=third_party/musl
+TCC=third_party/tcc-root/usr
+if [ -x "$MUSL/bin/musl-gcc" ]; then
+    # user/c/*.c host'ta musl ile statik derlenir ve /bin'e "c-<ad>" olarak girer
     for source in user/c/*.c; do
-        name=c-$(basename "$source" .c)
-        third_party/musl/bin/musl-gcc -static -O1 -o "$C_OUT/$name" "$source"
-        C_PROGRAMS="$C_PROGRAMS $name"
+        "$MUSL/bin/musl-gcc" -static -O1 -o "$ROOTFS/bin/c-$(basename "$source" .c)" "$source"
     done
+    # OS içinde derleme için musl başlıkları ve kütüphaneleri
+    mkdir -p "$ROOTFS/usr/include" "$ROOTFS/usr/lib"
+    cp -r "$MUSL/include/." "$ROOTFS/usr/include/"
+    cp "$MUSL"/lib/*.a "$MUSL/lib/crt1.o" "$MUSL/lib/crti.o" "$MUSL/lib/crtn.o" "$ROOTFS/usr/lib/"
 else
     echo "uyari: musl yok, C programlari atlandi (./tools/build-musl.sh)" >&2
+fi
+if [ -x "$TCC/bin/tcc" ] && [ -d "$ROOTFS/usr/lib" ]; then
+    cp "$TCC/bin/tcc" "$ROOTFS/bin/tcc"
+    mkdir -p "$ROOTFS/usr/lib/tcc"
+    cp "$TCC/lib/tcc/libtcc1.a" "$ROOTFS/usr/lib/tcc/"
+    cp -r "$TCC/lib/tcc/include" "$ROOTFS/usr/lib/tcc/include"
+    cp user/c-src/*.c "$ROOTFS/usr/share/src/"
 fi
 
 ESP=target/esp
@@ -35,7 +51,7 @@ mkdir -p "$ESP/EFI/BOOT" "$ESP/boot"
 cp /usr/share/limine/BOOTX64.EFI "$ESP/EFI/BOOT/BOOTX64.EFI"
 cp limine.conf "$ESP/limine.conf"
 cp "$KERNEL" "$ESP/boot/kernel"
-tar --format=ustar -cf "$ESP/boot/initrd.tar" -C "$USER_OUT" $PROGRAMS ${C_PROGRAMS:+-C "$ROOT/$C_OUT" $C_PROGRAMS}
+tar --format=ustar -cf "$ESP/boot/initrd.tar" -C "$ROOTFS" .
 
 VARS=target/OVMF_VARS.fd
 [ -f "$VARS" ] || cp /usr/share/edk2/x64/OVMF_VARS.4m.fd "$VARS"

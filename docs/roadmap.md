@@ -88,9 +88,9 @@ Makinede durum (2026-11-04): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64`
 - Not: "İndirip çalıştırmak" bu aşamada ancak statik ikililer için gerçekçi. Dinamik bağlama ayrı, daha geniş bir iş.
 
 ### M9: Derleyici ve kendi programını derleme (~8-16 hafta, belirsiz)
-- [ ] Küçük bir derleyici (`tcc` ilk aday) senin OS'unda çalışıyor
-- [ ] Yeterli bellek yönetimi, dosya sistemi ve süreç desteği (M8'deki eksikler burada ortaya çıkar)
-- Bitti ölçütü: OS içinde bir C dosyası yazıp `tcc` ile derleyip çalıştırabiliyorsun.
+- [x] Küçük bir derleyici (`tcc` ilk aday) senin OS'unda çalışıyor
+- [x] Yeterli bellek yönetimi, dosya sistemi ve süreç desteği (M8'deki eksikler burada ortaya çıkar)
+- Bitti ölçütü: OS içinde bir C dosyası yazıp `tcc` ile derleyip çalıştırabiliyorsun. Sağlandı (2026-11-04): `tests/tcc_test.py` 13/13; kabukta `echo` ile yazılan ve hazır C kaynakları derlenip çalıştı. Ayrıntı: `notes/m9-derleyici.md`. Not: Dosyalar bellekte, yeniden başlatmada kaybolur.
 - Not: Rust derleyicisini OS içinde çalıştırmak bu planın dışında; çok daha ağır bir hedef.
 
 ## Toplam beklenti

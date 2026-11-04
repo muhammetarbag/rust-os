@@ -6,7 +6,7 @@ use crate::sync::SpinLock;
 use crate::{pmm, vmm};
 
 pub const HEAP_START: u64 = 0xffff_a000_0000_0000;
-pub const HEAP_SIZE: u64 = 2 * 1024 * 1024;
+pub const HEAP_SIZE: u64 = 24 * 1024 * 1024;
 
 /// Boş bir bloğun başına yazılan başlık. Bloklar adrese göre sıralı tutulur ve
 /// serbest bırakılırken komşularıyla birleştirilir.

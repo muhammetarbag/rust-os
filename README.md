@@ -1,0 +1,45 @@
+# Rust OS
+
+Rust ile sıfırdan yazılmış, Unix benzeri, x86_64 bir öğrenme işletim sistemi. QEMU/UEFI üzerinde Limine ile açılır.
+Amaç ürün değil, bir OS'un nasıl çalıştığını yazarak öğrenmek. Niyet ve yol haritası: `docs/intent/rust-os.md`,
+`docs/roadmap.md`; her kilometre taşının "ne yaptık, neden öyle" notu `docs/notes/` altında.
+
+## Neler çalışıyor
+
+Önyükleme, kesmeler, sanal bellek ve heap, öncelikli (preemptive) scheduler, ring 3 süreçleri, `fork`/`exec`/`wait`,
+VFS (tar kök dosya sistemi + RAM `/tmp`), borular, TTY ve bir kabuk (`sh`, boru ve yönlendirme),
+Linux sistem çağrı uyumluluğu (musl ile derlenmiş statik C programları çalışır) ve OS içinde çalışan bir C derleyicisi (`tcc`).
+Henüz yok: disk üzerinde kalıcı dosya sistemi, ağ, ekran (yalnızca seri konsol), çok çekirdek.
+
+## Çalıştırma
+
+```sh
+./tools/build-musl.sh   # bir kez: C programları için musl (indirir, derler)
+./tools/build-tcc.sh    # bir kez: OS içinde çalışacak tcc
+./run.sh                # derler ve QEMU'yu açar; kabuk seri terminalde (çıkmak için: exit)
+```
+
+Gerekenler: Rust (stable, `x86_64-unknown-none` hedefi), QEMU, OVMF (`edk2-ovmf`), Limine, `gcc`/`make`/`git`/`curl`.
+musl/tcc kurulu değilse `run.sh` onları atlar (yalnızca Rust programlarıyla açılır).
+
+Kabukta denenecekler: `ls /bin`, `echo merhaba | wc`, `tcc -static -o /tmp/hi /usr/share/src/hi.c` sonra `/tmp/hi dunya`.
+
+## Testler
+
+Kernel açılışta kendi kendini sınar (bellek, scheduler, kullanıcı alanı, dosya sistemi, C programları); biri başarısız olursa panic eder.
+Uçtan uca testler QEMU'yu seri porttan sürer:
+
+```sh
+python3 -I tests/shell_test.py   # kabuk, borular, yönlendirme, C programları
+python3 -I tests/tcc_test.py     # OS içinde tcc ile derleme (musl ve tcc kurulu olmalı)
+```
+
+## Dizin yapısı
+
+| Yol | İçerik |
+|---|---|
+| `src/` | Kernel (boot, kesmeler, bellek, scheduler, VFS, syscall'lar, Linux uyumluluğu) |
+| `user/` | Kullanıcı alanı: `userland` kütüphanesi, Rust programları (`src/bin`), C programları (`c/`), tcc örnekleri (`c-src/`) |
+| `tests/` | Uçtan uca testler |
+| `tools/` | musl ve tcc derleme betikleri |
+| `docs/` | Niyet, yol haritası, kilometre taşı notları |

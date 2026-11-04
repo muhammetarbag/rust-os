@@ -432,6 +432,10 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         // musl `fork()` = clone(SIGCHLD); yalnızca çıkış sinyali içeren (bellek paylaşmayan) klonlar desteklenir.
         SYS_CLONE if a & !SIGCHLD_ONLY_MASK == 0 => process::fork(frame),
         SYS_VFORK => process::fork(frame),
-        _ => ENOSYS,
+        number => {
+            // Hangi çağrının eksik olduğunu görmek için günlüğe yazılır.
+            crate::println!("[ENOSYS] bilinmeyen sistem cagrisi {} (surec {})", number, scheduler::current_id());
+            ENOSYS
+        }
     }
 }

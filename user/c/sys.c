@@ -95,8 +95,12 @@ int main(void) {
         _exit(127);
     }
     close(fds[1]);
+    /* Boru mesaj sınırı korumaz: çocuk çıktıyı parça parça yazabilir, dosya sonuna kadar okunmalı. */
     char output[64] = {0};
-    ssize_t length = read(fds[0], output, sizeof output - 1);
+    size_t length = 0;
+    ssize_t received;
+    while (length < sizeof output - 1 && (received = read(fds[0], output + length, sizeof output - 1 - length)) > 0)
+        length += received;
     close(fds[0]);
     int status;
     CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
