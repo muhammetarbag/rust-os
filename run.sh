@@ -16,7 +16,7 @@ USER_OUT=user/target/x86_64-unknown-none/release
 # Kök dosya sistemi: /bin (programlar), /usr (C başlıkları, kütüphaneler), /tmp (boş; RAM dosya sistemi bağlanır)
 ROOTFS=target/rootfs
 rm -rf "$ROOTFS"
-mkdir -p "$ROOTFS/bin" "$ROOTFS/tmp" "$ROOTFS/usr/share/src"
+mkdir -p "$ROOTFS/bin" "$ROOTFS/tmp" "$ROOTFS/data" "$ROOTFS/usr/share/src"
 
 for source in user/src/bin/*.rs; do
     name=$(basename "$source" .rs)
@@ -53,6 +53,16 @@ cp limine.conf "$ESP/limine.conf"
 cp "$KERNEL" "$ESP/boot/kernel"
 tar --format=ustar -cf "$ESP/boot/initrd.tar" -C "$ROOTFS" .
 
+# Kalıcı disk (ext2). Yoksa oluşturulur; var olan imaj korunur (sıfırlamak için target/disk.img'i silin).
+# Yalnızca desteklediğimiz özelliklerle: 1 KiB blok, 128 bayt i-node, genel amaçlı olmayan sade ext2.
+DISK=target/disk.img
+if [ ! -f "$DISK" ]; then
+    mkdir -p target/diskroot
+    printf 'bu dosya diskte, mke2fs ile yazildi\n' > target/diskroot/README.txt
+    mke2fs -q -t ext2 -b 1024 -I 128 -O ^resize_inode,^dir_index,^ext_attr,^large_file,^sparse_super,^filetype \
+        -d target/diskroot -F "$DISK" 16M
+fi
+
 VARS=target/OVMF_VARS.fd
 [ -f "$VARS" ] || cp /usr/share/edk2/x64/OVMF_VARS.4m.fd "$VARS"
 
@@ -65,5 +75,7 @@ exec qemu-system-x86_64 \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd \
     -drive if=pflash,format=raw,file="$VARS" \
     -drive format=raw,file=fat:rw:"$ESP" \
+    -drive if=none,id=disk0,format=raw,file="$DISK" \
+    -device virtio-blk-pci,drive=disk0,disable-modern=on \
     ${QEMU_EXTRA:-} \
     "${EXTRA[@]}"

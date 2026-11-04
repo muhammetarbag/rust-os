@@ -71,8 +71,8 @@ Makinede durum (2026-11-04): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64`
 ### M6: Dosya sistemi (~4-6 hafta)
 - [x] VFS soyutlaması
 - [x] Önyükleme dosyaları için initrd (tar) ve bellek içi dosya sistemi
-- [ ] Blok aygıtı (virtio-blk) ve basit bir diskli dosya sistemi (ext2 salt okunur başlayıp yazmaya genişletilebilir) — yapılmadı, M8 sonrasına ertelendi
-- Bitti ölçütü: Kullanıcı programı `open`/`read`/`write`/`close` ile dosyalara erişiyor; yazılan veri QEMU yeniden başlatılınca disk imajında duruyor. Kısmen sağlandı (2026-11-04): dosya erişimi çalışıyor (`fstest`), ama veri yalnızca bellekte; kalıcılık için disk sürücüsü eksik. Ayrıntı: `notes/m6-dosya-sistemi.md`.
+- [x] Blok aygıtı (virtio-blk) ve basit bir diskli dosya sistemi (ext2 okuma ve yazma)
+- Bitti ölçütü: Kullanıcı programı `open`/`read`/`write`/`close` ile dosyalara erişiyor; yazılan veri QEMU yeniden başlatılınca disk imajında duruyor. Sağlandı (2026-11-04): ilk yarı `notes/m6-dosya-sistemi.md`, disk `notes/m6b-disk.md`; `tests/disk_test.py` iki açılışta kalıcılığı ve host `e2fsck` bütünlüğünü doğruluyor.
 
 ### M7: Terminal ve shell (~3-4 hafta)
 - [x] Klavye sürücüsü, TTY ve satır düzenleme

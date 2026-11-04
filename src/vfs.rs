@@ -2,6 +2,9 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::blockdev;
+use crate::ext2::Ext2;
+use crate::println;
 use crate::ramfs::RamFs;
 use crate::sync::SpinLock;
 use crate::syscall::{EEXIST, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS};
@@ -63,6 +66,12 @@ static MOUNTS: SpinLock<Vec<Mount>> = SpinLock::new(Vec::new());
 pub fn init() {
     mount("/", Arc::new(TarFs::from_initrd()));
     mount("/tmp", Arc::new(RamFs::new()));
+    if blockdev::capacity_sectors().is_some() {
+        match Ext2::mount() {
+            Ok(fs) => mount("/data", Arc::new(fs)),
+            Err(errno) => println!("disk bagli degil: ext2 baglanamadi (hata {})", errno),
+        }
+    }
 }
 
 pub fn mount(path: &str, fs: Arc<dyn Filesystem>) {

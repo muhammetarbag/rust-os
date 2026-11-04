@@ -34,6 +34,8 @@ pub const SYS_READDIR: u64 = 400;
 pub const SYS_SLEEP: u64 = 401;
 
 pub const ENOENT: i64 = -2;
+pub const EIO: i64 = -5;
+pub const EFBIG: i64 = -27;
 pub const EBADF: i64 = -9;
 pub const ECHILD: i64 = -10;
 pub const ENOMEM: i64 = -12;

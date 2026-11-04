@@ -3,9 +3,11 @@
 
 extern crate alloc;
 
+mod blockdev;
 mod boot;
 mod cpu;
 mod elf;
+mod ext2;
 mod files;
 mod fpu;
 mod gdt;
@@ -15,6 +17,7 @@ mod initrd;
 mod keyboard;
 mod linux;
 mod memtest;
+mod pci;
 mod pic;
 mod pipe;
 mod pit;
@@ -68,6 +71,10 @@ pub extern "C" fn _start() -> ! {
         heap::HEAP_SIZE / 1024
     );
     memtest::run();
+
+    if blockdev::init() {
+        println!("disk: virtio-blk, {} MiB", blockdev::capacity_sectors().unwrap_or(0) * 512 / (1024 * 1024));
+    }
 
     vfs::init();
     scheduler::init();

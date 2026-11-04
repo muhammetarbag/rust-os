@@ -12,8 +12,13 @@ PROMPT = rb"sh:/[^\n$]*\$ "
 
 
 class Shell:
-    def __init__(self, boot_timeout=300):
+    def __init__(self, boot_timeout=300, fresh_disk=False):
         self.failures = 0
+        if fresh_disk:
+            # Her testte aynı başlangıç: ext2 imajını sil, run.sh yeniden oluşturur
+            disk = os.path.join(ROOT, "target", "disk.img")
+            if os.path.exists(disk):
+                os.remove(disk)
         self.buffer = b""
         self.proc = subprocess.Popen(["./run.sh"], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         print("QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...", flush=True)

@@ -57,6 +57,27 @@ impl FrameAllocator {
         None
     }
 
+    /// Fiziksel olarak ardışık `count` boş çerçeve arar (DMA tamponları için).
+    fn alloc_contiguous(&mut self, count: usize) -> Option<u64> {
+        let mut run = 0;
+        for frame in 0..self.frames {
+            if self.is_used(frame) {
+                run = 0;
+                continue;
+            }
+            run += 1;
+            if run == count {
+                let first = frame + 1 - count;
+                for used in first..=frame {
+                    self.set_used(used);
+                }
+                self.free -= count;
+                return Some(first as u64 * FRAME_SIZE);
+            }
+        }
+        None
+    }
+
     fn free_frame(&mut self, phys: u64) {
         assert!(phys % FRAME_SIZE == 0, "hizasiz frame adresi {:#x}", phys);
         let frame = (phys / FRAME_SIZE) as usize;
@@ -117,6 +138,11 @@ pub fn init() {
 
 pub fn alloc_frame() -> Option<u64> {
     PMM.lock().alloc()
+}
+
+/// Fiziksel olarak ardışık `count` çerçeve ayırır; DMA tamponları için, genelde hiç serbest bırakılmaz.
+pub fn alloc_contiguous(count: usize) -> Option<u64> {
+    PMM.lock().alloc_contiguous(count)
 }
 
 pub fn free_frame(phys: u64) {

@@ -9,7 +9,8 @@ Amaç ürün değil, bir OS'un nasıl çalıştığını yazarak öğrenmek. Niy
 Önyükleme, kesmeler, sanal bellek ve heap, öncelikli (preemptive) scheduler, ring 3 süreçleri, `fork`/`exec`/`wait`,
 VFS (tar kök dosya sistemi + RAM `/tmp`), borular, TTY ve bir kabuk (`sh`, boru ve yönlendirme),
 Linux sistem çağrı uyumluluğu (musl ile derlenmiş statik C programları çalışır) ve OS içinde çalışan bir C derleyicisi (`tcc`).
-Henüz yok: disk üzerinde kalıcı dosya sistemi, ağ, ekran (yalnızca seri konsol), çok çekirdek.
+Kalıcı disk de var: virtio-blk + ext2, `/data` altında; `target/disk.img` yeniden başlatmalar arasında korunur.
+Henüz yok: ağ, ekran (yalnızca seri konsol), sinyaller, çok çekirdek.
 
 ## Çalıştırma
 
@@ -32,6 +33,7 @@ Uçtan uca testler QEMU'yu seri porttan sürer:
 ```sh
 python3 -I tests/shell_test.py   # kabuk, borular, yönlendirme, C programları
 python3 -I tests/tcc_test.py     # OS içinde tcc ile derleme (musl ve tcc kurulu olmalı)
+python3 -I tests/disk_test.py    # kalıcı disk: iki açılış, host'ta e2fsck/debugfs (diski sıfırlar)
 ```
 
 ## Dizin yapısı
