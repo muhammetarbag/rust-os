@@ -104,8 +104,8 @@ OS içinde `tcc` ile C derleyip çalıştırma; `/data` altında kalıcı ext2 d
 DHCP'de kira yenileme, DNS'te TCP/önbellek/CNAME yok; TCP'de tıkanıklık denetimi/SACK/loopback yok (m15-tcp.md); sigaltstack/sigsuspend/gerçek zamanlı sinyal kuyruğu yok (m17); ext2'de günlük yok, yalnızca okuma için yazma-geçişli blok önbelleği var (m19); `mprotect` ile COW sayfası salt okunur yapılırsa koruma delinir; gerçek donanım desteği yok;
 SMP yalnızca "ikinci çekirdek çalışıyor" gösterisi (scheduler/kilitler tek çekirdeklik varsayar, m20 F4); disk ve ağ gönderimi kesme yerine yoklama
 kullanıyor (ağ alımı kesmeli, m20 F3); kernel yığını sabit 64 KiB; ekran konsolunda imleç ve renk yok.
-AÇIK SORUN: 16 testlik son regresyonda bir kez, `disk_test`in ikinci açılışında kernel'in kendi `cowtest` adımında sistem donmuştu; 17+ yeniden açılışta tekrarlanmadı
-(ayrıntı ve yakalama yöntemi: `docs/notes/m20-saglamlastirma.md`, "Regresyon ve bilinen aralıklı sorun"). Yeni iş başlamadan önce araştırılmalı.
+ÇÖZÜLDÜ (eski "cowtest donması"): donma değil, `cowtest` adım 2'nin yarış durumuydu; test düzeltildi, 1000 açılışta hata yok
+(ayrıntı: `docs/notes/m20-saglamlastirma.md`, "Aralıklı cowtest hatası").
 
 ## 5. Yol (sırayla ilerlenir)
 

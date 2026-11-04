@@ -34,6 +34,9 @@ fn main(_args: &[&str]) -> i32 {
     let before = meminfo();
     let child = fork();
     if child == 0 {
+        // meminfo sistem geneli sayar: ebeveyn kendi paylaşımlı yığın sayfalarını kopyalarken (println)
+        // ölçüm penceresine denk gelmesin; ebeveyn waitpid'de bloklanana kadar bekle.
+        sleep(30);
         let first = meminfo();
         put(0, 9); // tek sayfa kopyalanır
         let second = meminfo();
