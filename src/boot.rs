@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use limine::memory_map::Entry;
-use limine::request::{HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker, RequestsStartMarker, StackSizeRequest};
+use limine::request::{FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker, RequestsStartMarker, StackSizeRequest};
 use limine::BaseRevision;
 
 const KERNEL_STACK_SIZE: u64 = 256 * 1024;
@@ -31,6 +31,10 @@ static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
 static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
 
 #[used]
+#[unsafe(link_section = ".limine_requests")]
+static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
+
+#[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
 
@@ -56,6 +60,33 @@ pub fn initrd() -> Option<&'static [u8]> {
     let response = MODULE_REQUEST.get_response()?;
     let file = response.modules().iter().find(|file| file.path().to_bytes().ends_with(b"initrd.tar"))?;
     Some(unsafe { core::slice::from_raw_parts(file.addr(), file.size() as usize) })
+}
+
+/// Limine'in ayarladığı ilk grafik çerçeve tamponu (varsa).
+pub struct FramebufferInfo {
+    pub address: *mut u8,
+    pub width: usize,
+    pub height: usize,
+    pub pitch: usize,
+    pub bits_per_pixel: u16,
+    pub red_shift: u8,
+    pub green_shift: u8,
+    pub blue_shift: u8,
+}
+
+pub fn framebuffer() -> Option<FramebufferInfo> {
+    let response = FRAMEBUFFER_REQUEST.get_response()?;
+    let framebuffer = response.framebuffers().next()?;
+    Some(FramebufferInfo {
+        address: framebuffer.addr(),
+        width: framebuffer.width() as usize,
+        height: framebuffer.height() as usize,
+        pitch: framebuffer.pitch() as usize,
+        bits_per_pixel: framebuffer.bpp(),
+        red_shift: framebuffer.red_mask_shift(),
+        green_shift: framebuffer.green_mask_shift(),
+        blue_shift: framebuffer.blue_mask_shift(),
+    })
 }
 
 pub fn memory_map() -> &'static [&'static Entry] {

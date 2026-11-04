@@ -8,6 +8,7 @@ mod boot;
 mod cpu;
 mod elf;
 mod ext2;
+mod fbcon;
 mod files;
 mod fpu;
 mod gdt;
@@ -45,6 +46,7 @@ const TIMER_HZ: u32 = 100;
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     serial::init();
+    fbcon::init();
     println!("merhaba kernel");
 
     fpu::init();
@@ -97,7 +99,10 @@ pub extern "C" fn _start() -> ! {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     cpu::disable_interrupts();
-    unsafe { serial::force_unlock() };
+    unsafe {
+        serial::force_unlock();
+        fbcon::force_unlock();
+    }
     println!("PANIC: {}", info);
     cpu::halt_loop()
 }

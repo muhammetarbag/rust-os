@@ -73,8 +73,20 @@ pub fn read_byte() -> Option<u8> {
     SERIAL.lock().read_byte()
 }
 
+/// Çıktıyı hem seri porta hem (varsa) ekran konsoluna yazar.
+struct Sinks<'a>(&'a mut SerialPort);
+
+impl Write for Sinks<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0.write_str(text)?;
+        crate::fbcon::write_str(text);
+        Ok(())
+    }
+}
+
 pub fn _print(args: fmt::Arguments) {
-    SERIAL.lock().write_fmt(args).ok();
+    let mut serial = SERIAL.lock();
+    Sinks(&mut serial).write_fmt(args).ok();
 }
 
 pub unsafe fn force_unlock() {

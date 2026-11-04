@@ -10,7 +10,9 @@ Amaç ürün değil, bir OS'un nasıl çalıştığını yazarak öğrenmek. Niy
 VFS (tar kök dosya sistemi + RAM `/tmp`), borular, TTY ve bir kabuk (`sh`, boru ve yönlendirme),
 Linux sistem çağrı uyumluluğu (musl ile derlenmiş statik C programları çalışır) ve OS içinde çalışan bir C derleyicisi (`tcc`).
 Kalıcı disk de var: virtio-blk + ext2, `/data` altında; `target/disk.img` yeniden başlatmalar arasında korunur.
-Henüz yok: ağ, ekran (yalnızca seri konsol), sinyaller, çok çekirdek.
+Çıktı hem seri porta hem ekrandaki yazı konsoluna (framebuffer) gider; giriş seri terminalden ya da PS/2 klavyeden.
+`python3 -I tools/screenshot.py "ls /bin"` ekran görüntüsü alır (`target/screen.png`).
+Henüz yok: ağ, sinyaller, çok çekirdek.
 
 ## Çalıştırma
 
