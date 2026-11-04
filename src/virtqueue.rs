@@ -12,6 +12,8 @@ pub const REG_QUEUE_SIZE: u16 = 0x0C;
 pub const REG_QUEUE_SELECT: u16 = 0x0E;
 pub const REG_QUEUE_NOTIFY: u16 = 0x10;
 pub const REG_STATUS: u16 = 0x12;
+/// Okununca temizlenen kesme durum yazmacı (bit 0: kuyruk, bit 1: yapılandırma değişti).
+pub const REG_ISR_STATUS: u16 = 0x13;
 
 pub const STATUS_ACKNOWLEDGE: u8 = 1;
 pub const STATUS_DRIVER: u8 = 2;
@@ -62,6 +64,12 @@ impl Queue {
                 last_used: 0,
             })
         }
+    }
+
+    /// Aygıta bu kuyruk için tamamlanma kesmesi göndermemesini söyler (`VIRTQ_AVAIL_F_NO_INTERRUPT`); yoklayarak
+    /// bekleyen kuyruklar (disk, ağ gönderimi) için.
+    pub fn suppress_interrupts(&self) {
+        unsafe { (self.available as *mut u16).write_volatile(1) };
     }
 
     pub fn size(&self) -> u16 {

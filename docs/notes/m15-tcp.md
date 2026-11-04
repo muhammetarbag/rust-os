@@ -12,7 +12,7 @@
 - `net.rs`: IPv4 protokol 6 → `tcp::handle_segment`, `netd` her vuruşta `tcp::tick()`; `send_ip` ve `checksum` `pub(crate)`.
 - `files.rs`: `Handle`'a `connect`, `listen`, `accept`, `shutdown` (varsayılan `ENOTSOCK`).
 - `sysnet.rs`/`linux.rs`: Linux numaralı `connect` 42, `accept` 43 / `accept4` 288, `shutdown` 48, `listen` 50, `setsockopt` 54 (hiçbir şey yapmaz, 0 döner); `sendto` adres boşsa `write`'a, `recvfrom` bağlı soketlerde `read`'e eşlenir. Yeni errno'lar: `ECONNRESET`, `EISCONN`, `ENOTCONN`, `ECONNREFUSED`.
-- Bu OS'a özgü `netdrop` (406): her N. TCP segmentini (gelen ve giden) düşürür ve yeniden gönderim/düşürülen sayaçlarını verir. Yeniden gönderim koduna gerçek bir kayıp ortamı sağlamak için (QEMU kullanıcı modu ağı hiç paket kaybetmez).
+- Bu OS'a özgü `netdrop` (406): TCP segmentlerinin (gelen ve giden) ortalama 1/N'ini düşürür (başta kesinlikle her N. segmentti; m20'de sözde rastgeleye çevrildi, bkz. orada) ve yeniden gönderim/düşürülen sayaçlarını verir. Yeniden gönderim koduna gerçek bir kayıp ortamı sağlamak için (QEMU kullanıcı modu ağı hiç paket kaybetmez).
 - Programlar: `nc A.B.C.D PORT` (stdin→soket, soket→stdout; poll olmadığı için `fork` ile iki süreç), `wget http://IP[:PORT]/yol [DOSYA]` (HTTP/1.0, Content-Length denetimi), `httpd PORT [KÖK]` (dosya sunar, bağlantıları sırayla işler, `/__cik` ile kapanır), `sum [-y] [DOSYA]` (bayt sayısı ve toplamı; `-y` yavaş okur), `netdrop [N]`.
 - `tests/tcp_test.py`.
 

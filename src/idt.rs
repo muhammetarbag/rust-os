@@ -2,7 +2,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
 use crate::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS};
-use crate::{cpu, keyboard, kstack, pic, pit, port, println, process, scheduler, serial, signal, tty};
+use crate::{cpu, keyboard, kstack, pic, pit, port, println, process, scheduler, serial, signal, tty, virtio_net};
 
 const VECTOR_COUNT: usize = 256;
 const STUB_COUNT: usize = 48; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
@@ -242,6 +242,10 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
                 tty::input(byte);
             }
             pic::end_of_interrupt(frame.vector as u8);
+        }
+        vector if virtio_net::irq_vector() == Some(vector as u8) => {
+            virtio_net::handle_interrupt();
+            pic::end_of_interrupt(vector as u8);
         }
         vector if vector < IRQ_BASE as u64 => {
             panic!("ISTISNA {} error_code={:#x}\n{:#x?}", vector, frame.error_code, frame);

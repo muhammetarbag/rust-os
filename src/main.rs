@@ -93,9 +93,11 @@ pub extern "C" fn _start() -> ! {
     scheduler::init();
     net::init();
     cpu::enable_interrupts();
+    let (tsc_start, tick_start) = (time::rdtsc(), pit::ticks());
     while pit::ticks() < TIMER_HZ as u64 {
         cpu::halt();
     }
+    time::set_tsc_rate(time::rdtsc() - tsc_start, pit::ticks() - tick_start);
     println!("zamanlayici calisiyor: {} tick = 1 saniye", pit::ticks());
 
     schedtest::run();

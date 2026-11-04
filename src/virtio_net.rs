@@ -1,12 +1,15 @@
-//! virtio-net (eski/legacy PCI arayüzü) ağ kartı sürücüsü. Kesme kullanmaz: gelen paketler `poll` ile
-//! (ağ iş parçacığı tarafından) toplanır, gönderim eş zamanlıdır (tamamlanana kadar yoklanır).
+//! virtio-net (eski/legacy PCI arayüzü) ağ kartı sürücüsü. Alım kesmeyle uyandırılır: kart bir paket alınca PCI INTx hattı
+//! (PIC IRQ'su) tetiklenir, işleyici ağ iş parçacığını (`netd`) uyandırır, o da `poll` ile tamponları toplar. Kesme
+//! gelmezse (IRQ atanmamış ya da kapatılmış) `netd` her zamanlayıcı vuruşunda yoklamaya devam eder. Gönderim eş zamanlıdır
+//! (aygıt alana kadar yoklanır).
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 
 use crate::port::{inb, inl, outb, outl, outw};
 use crate::sync::SpinLock;
-use crate::virtqueue::{DESC_WRITE, Queue, REG_QUEUE_NOTIFY, REG_STATUS, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK};
-use crate::{boot, pci, pmm, println};
+use crate::virtqueue::{DESC_WRITE, Queue, REG_ISR_STATUS, REG_QUEUE_NOTIFY, REG_STATUS, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK};
+use crate::{boot, pci, pic, pmm, println};
 
 const VIRTIO_VENDOR: u16 = 0x1AF4;
 const VIRTIO_NET_LEGACY: u16 = 0x1000;
@@ -23,6 +26,52 @@ const RX_BUFFERS: usize = 32;
 const RX_BUFFER_BYTES: u32 = 2048;
 pub const MAX_FRAME: usize = 1514;
 const POLL_LIMIT: u64 = 20_000_000;
+
+/// Kesme için: G/Ç tabanı (kilitsiz erişim; işleyici `NIC` kilidini almaz), PIC IRQ numarası (0 = yok), kesme sayısı.
+static IO_BASE: AtomicU16 = AtomicU16::new(0);
+static IRQ_LINE: AtomicU8 = AtomicU8::new(0);
+static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+
+/// Kartın bağlı olduğu PIC IRQ numarası (kesme kullanılabiliyorsa).
+pub fn irq_line() -> Option<u8> {
+    match IRQ_LINE.load(Ordering::Relaxed) {
+        0 => None,
+        line => Some(line),
+    }
+}
+
+/// IRQ'nun IDT vektörü.
+pub fn irq_vector() -> Option<u8> {
+    irq_line().map(|line| line + crate::idt::IRQ_BASE)
+}
+
+/// Kesmeyi PIC'te açar/kapatır; kesme hattı yoksa `false`.
+pub fn set_interrupts_enabled(enabled: bool) -> bool {
+    let Some(line) = irq_line() else {
+        return false;
+    };
+    if enabled {
+        pic::unmask(line);
+    } else {
+        pic::mask(line);
+    }
+    true
+}
+
+pub fn interrupt_count() -> u64 {
+    INTERRUPTS.load(Ordering::Relaxed)
+}
+
+/// IRQ işleyicisi: kartın kesme durum yazmacını okuyarak hattı bırakır, ağ iş parçacığını uyandırır.
+pub fn handle_interrupt() {
+    let base = IO_BASE.load(Ordering::Relaxed);
+    if base != 0 {
+        unsafe { inb(base + REG_ISR_STATUS) };
+    }
+    crate::blockdev::acknowledge_interrupt(); // hattı paylaşan disk de bırakılsın
+    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    crate::net::on_interrupt();
+}
 
 struct Nic {
     io_base: u16,
@@ -61,6 +110,7 @@ pub fn init() -> Option<[u8; 6]> {
 
         let rx = Queue::new(io_base, 0)?;
         let tx = Queue::new(io_base, 1)?;
+        tx.suppress_interrupts(); // gönderim yoklanarak beklenir
 
         let mut rx_pages = Vec::new();
         let mut nic_rx = rx;
@@ -87,6 +137,12 @@ pub fn init() -> Option<[u8; 6]> {
             rx_pages,
             tx_page,
         });
+        IO_BASE.store(io_base, Ordering::Relaxed);
+        let line = device.interrupt_line();
+        if (1..=15).contains(&line) {
+            IRQ_LINE.store(line, Ordering::Relaxed);
+            pic::unmask(line);
+        }
         Some(mac)
     }
 }

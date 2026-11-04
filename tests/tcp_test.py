@@ -3,7 +3,7 @@
   guest -> ana makine: wget ile 100 KB indirme (dosyaya ve boruya), 404, nc ile yankı sunucusu, nc ile 100 KB yükleme,
                        kapalı porta bağlanma (ECONNREFUSED)
   pencere yönetimi:    yavaş okuyan guest (alıcı penceresi dolar), yavaş okuyan ana makine (guest'in gönderim penceresi)
-  paket kaybı:         `netdrop N` ile her N. segment düşürülürken indirme ve yükleme; yeniden gönderim sayaçları
+  paket kaybı:         `netdrop N` ile segmentlerin ortalama 1/N'i (sözde rastgele) düşürülürken indirme ve yükleme; yeniden gönderim sayaçları
   ana makine -> guest: guest'teki httpd'den (port yönlendirmeyle) tcc ikilisini (400+ KB) indirme, 404, çoklu istek,
                        kayıplı ağda da aynısı
 Kullanım: python3 -I tests/tcp_test.py"""

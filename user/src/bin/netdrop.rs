@@ -3,7 +3,7 @@
 
 use userland::{entry, netdrop, println};
 
-/// `netdrop [N]`: N verilirse her N. TCP segmentini düşürmeye başlar (0 = kapat); sonra sayaçları yazar.
+/// `netdrop [N]`: N verilirse TCP segmentlerinin ortalama 1/N'ini (sözde rastgele) düşürmeye başlar (0 = kapat); sonra sayaçları yazar.
 /// Yeniden gönderim mantığını sınamak için kullanılır.
 fn main(args: &[&str]) -> i32 {
     let every = match args.get(1) {

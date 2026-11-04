@@ -40,6 +40,14 @@ struct VirtioBlock {
     data_page: u64,
 }
 
+/// Disk aygıtının kesme durum yazmacını okuyarak (temizler) olası bir INTx hattını bırakır. Ağ kartıyla aynı IRQ hattını
+/// paylaşabilir; seviye tetiklemeli hat bırakılmazsa kesme sürekli yinelenirdi.
+pub fn acknowledge_interrupt() {
+    if let Some(device) = DEVICE.lock().as_ref() {
+        unsafe { inb(device.io_base + crate::virtqueue::REG_ISR_STATUS) };
+    }
+}
+
 /// Aygıta gönderilen okuma/yazma istekleri (blok önbelleğinin etkisini göstermek için).
 static READ_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static WRITE_REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -81,6 +89,7 @@ pub fn init() -> bool {
             println!("virtio-blk: kuyruk yok ya da bitisik bellek ayrilamadi");
             return false;
         };
+        queue.suppress_interrupts(); // istekler yoklanarak beklenir; disk kesmesi gerekmez
 
         let (Some(request_page), Some(data_page)) = (pmm::alloc_frame(), pmm::alloc_frame()) else {
             println!("virtio-blk: DMA sayfalari ayrilamadi");

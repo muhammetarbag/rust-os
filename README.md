@@ -55,6 +55,7 @@ python3 -I tests/tools_test.py   # dosya araçları, rename/ftruncate, ed + tcc 
 python3 -I tests/cache_test.py   # ext2 blok önbelleği: aynı iş yükünde disk istekleri, tutarlılık (diski sıfırlar, e2fsck)
 python3 -I tests/stack_test.py   # kullanıcı yığını 8 MiB'a kadar büyür, sınır aşımı SIGSEGV, bellek sızmaz
 python3 -I tests/kstack_test.py  # çekirdek yığını koruma sayfası: taşma açık mesajla durur
+python3 -I tests/irq_test.py     # ağ kesmesi: aynı ping kesme açık/kapalı (µs hassasiyetli RTT)
 ```
 
 ## Dizin yapısı

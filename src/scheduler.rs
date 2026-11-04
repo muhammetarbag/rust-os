@@ -507,6 +507,39 @@ pub fn sleep(ticks: u64) {
     }
 }
 
+/// Koşul doğruysa hiç uyumaz; değilse `sleep(ticks)` gibi uyur. Koşul kesmeler kapalıyken değerlendirilir: koşulu
+/// kuran bir kesme ile uykuya dalma arasında yarış olmaz (uyandırma kaybolmaz).
+pub fn sleep_unless(ticks: u64, skip: impl Fn() -> bool) {
+    let interrupts_were_enabled = cpu::interrupts_enabled();
+    cpu::disable_interrupts();
+    {
+        let mut scheduler = SCHEDULER.lock();
+        let index = scheduler.index_of(scheduler.current);
+        if skip() || scheduler.tasks[index].sig.deliverable() {
+            drop(scheduler);
+            if interrupts_were_enabled {
+                cpu::enable_interrupts();
+            }
+            return;
+        }
+        scheduler.tasks[index].state = State::Sleeping(pit::ticks() + ticks);
+    }
+    schedule();
+    if interrupts_were_enabled {
+        cpu::enable_interrupts();
+    }
+}
+
+/// `sleep` ile uyuyan bir görevi süresi dolmadan uyandırır (kesme işleyicisinden de çağrılabilir).
+pub fn wake_sleeping(id: u64) {
+    let mut scheduler = SCHEDULER.lock();
+    if let Some(task) = scheduler.tasks.iter_mut().find(|task| task.id == id) {
+        if matches!(task.state, State::Sleeping(_)) {
+            task.state = State::Ready;
+        }
+    }
+}
+
 pub fn current_id() -> u64 {
     SCHEDULER.lock().current
 }

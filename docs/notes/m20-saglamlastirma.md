@@ -33,3 +33,26 @@ Bu not F maddesinin parçalarını sırayla toplar; her parçanın ayrı testi v
 
 ### Sınırlar
 - Koruma yalnızca görev (çekirdek iş parçacığı ve süreç) yığınlarında; açılış yığını (Limine'in), çift hata yığını ve `SYSCALL_KERNEL_RSP` zaten görev yığınına işaret ettiğinden ayrı değil. Yığın boyutu 64 KiB sabit, taşma durumunda sistem durur (kurtarma yok). Koruma sayfası başına 4 KiB heap kaybı (görev başına). Yığın içindeki taşmanın bir üst bellekten taşması (yığının *üstüne* yazma) tespit edilmez.
+
+## F3. Ağ için kesme tabanlı G/Ç ve düşük gecikme
+
+### Ne yapıldı
+- virtio-net alım kesmesi: PCI yapılandırma alanındaki "kesme hattı" (0x3C) okunur (QEMU/OVMF'de atanmış IRQ), PIC'te açılır (`pic::unmask`; bağımlı PIC hatlarında ana PIC'te kademe IRQ2 de). İşleyici (`virtio_net::handle_interrupt`) kartın kesme durum yazmacını (legacy `ISR`, okununca temizlenir) okuyarak hattı bırakır, `net::on_interrupt` ile ağ iş parçacığını (`netd`) uyandırır ve EOI gönderir.
+- Hattı paylaşabilen virtio-blk'nin de durum yazmacı okunur ve disk/ağ gönderim kuyrukları için aygıta "tamamlanma kesmesi gönderme" bayrağı (`VIRTQ_AVAIL_F_NO_INTERRUPT`) kurulur: yoklayarak bekleyen kuyruklar kesme üretmez; yalnızca ağ alımı keser.
+- `netd` artık `sleep_unless(1, RX_PENDING)` ile uyur: kesme bir zamanlayıcı vuruşunu beklemeden uyandırır; kesme `netd` çalışırken gelirse bayrak sayesinde uyumadan bir tur daha atılır (uyandırma kaybolmaz). Kesme yoksa ya da maskeliyse eskisi gibi her vuruşta yoklar (TCP zamanlayıcıları da her turda çalışır).
+- `ping` ve ARP çözümü paketleri kendileri toplamak yerine `netd`'nin işlemesini bekler (`NET_WAITERS` ile `netd` paket işleyince uyandırılır; `ping` bekleyenler listesine ÖNCE yazılıp koşul SONRA denetlendiği için kayıp uyanma yok). Böylece ölçülen süre gerçek uyandırma gecikmesini içerir.
+- Mikrosaniye saati: TSC, açılıştaki 1 saniyelik zamanlayıcı beklemesi sırasında PIT'e göre kalibre edilir (`time::micros`). `ping` süreyi mikrosaniye (TSC) olarak döndürür ve `sure=0.789 ms` biçiminde yazar (eskiden 10 ms'lik vuruşla `sure<=N ms`).
+- Gözlem/denetim: `ifconfig` "kesme: IRQ N (M alim kesmesi)" gösterir; yeni `netirq [on|off]` (sistem çağrısı 409) kesmeyi PIC'te açar/kapatır (kapalıyken yoklama kipi, karşılaştırma için); `netinfo` 36 bayta çıktı (IRQ numarası, kesme sayısı).
+
+### Nasıl doğrulandı (`tests/irq_test.py`)
+- `ifconfig` bir IRQ hattı gösterir; kesme açıkken `ping 10.0.2.2 10`: ortalama 0,79 ms, alım kesmesi sayacı artar. `netirq off` iken aynı ping: ortalama 9,4 ms (örnekler ~10,1 ms: paket zamanlayıcı vuruşunu bekliyor), kesme sayacı artmaz (hat maskeli). Kesme açıkken ortalama < 3 ms ve yoklamadan en az 2 kat kısa; yeniden açınca ping çalışıyor. (Ölçülen fark ~12 kat.)
+- İlk sürümde ölçüm yanlıştı: `ping` gönderdikten hemen sonra kendisi `process_incoming()` çağırıyordu, QEMU yanıtı eşzamanlı kuyruğa koyduğu için iki kipte de ~0,4 ms çıktı; yani test kesmeyi değil ping'in kendi yoklamasını ölçüyordu. `ping` yalnızca `netd`'yi beklediğinde fark ortaya çıktı.
+- Negatif kontrol: Kesme işleyicisinde `netd` uyandırması kapatılınca (kesmeler gelmeye devam ederken) kesme açıkken RTT 9,8 ms'ye çıktı ve iki kontrol düştü.
+- Ağ testleri (`net_test`, `tcp_test`, `dhcp_test`) yeni yolla da geçer (aşağıdaki regresyon satırı).
+
+### Sınırlar
+- Yalnızca alım için kesme; gönderim hâlâ eşzamanlı yoklama (aygıt alana kadar bekler, küçük çerçevelerde µs). Disk kesmesi yok (yoklama).
+- Kesme hattı atanmamışsa (0/0xFF) otomatik yoklamaya dönülür ama bu durum test edilmedi (QEMU'da hat hep atanıyor). PIC (8259) kullanılıyor; IOAPIC/MSI yok. Seviye tetiklemeli hat için ISR durum yazmacını okumak şart (okunmazsa kesme sürekli yinelenir); paylaşılan hat yalnızca bilinen iki virtio aygıtı için ele alındı.
+- `netd` hâlâ tek iş parçacığı; TCP zamanlayıcı çözünürlüğü hâlâ 10 ms (RTO 1 sn+). Zaman damgası TSC'ye dayalı kalibrasyon gerçek donanımda frekans değişimlerine karşı kırılgan olabilir (QEMU'da sanal saat izlenir).
+- Bulgu (tcp_test): F3 sonrası `tcp_test`teki kayıplı indirme (`netdrop 7`) takıldı. Nedeni kesme yolu değil, kayıp düğmesinin kesinlikle periyodik olmasıydı (her 7. olay): olay sırası sabitlenince (kesme açıkken paket işleme zamanlaması değişti) konak tarafındaki (QEMU slirp) yeniden gönderilen aynı segment hep düşüyor ve slirp'in üstel yeniden gönderim geri çekilmesi 300 sn'de bile bitirtmiyordu (yoklama kipinde aynı yük 39 sn sürmüştü). Kesme açıkken `netdrop 25` 9 sn, kayıpsız 0,1 sn'de bitti. Düğme sabit tohumlu sözde rastgele (xorshift, ortalama 1/N) yapıldı; sonra `tcp_test` kesme açıkken geçti. Ders: periyodik kayıp, gerçek ağları taklit etmez ve test sonucunu olay sırasına bağlı yapar.
+- Regresyon: `shell_test`, `tcc_test`, `disk_test`, `signal_test`, `jobs_test`, `net_test`, `dhcp_test`, `sigh_test`, `jobctl_test`, `tools_test`, `cache_test`, `stack_test`, `kstack_test`, `irq_test` tam regresyonda geçti; `tcp_test` rastgele kayıp düzeltmesinden sonra ayrıca yeniden koşturulup geçti.

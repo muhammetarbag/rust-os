@@ -5,14 +5,14 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use crate::files::Handle;
 use crate::sync::SpinLock;
 use crate::syscall::{EADDRINUSE, EAGAIN, EHOSTUNREACH, EINTR, EINVAL, EMSGSIZE, ENOTSOCK, ETIMEDOUT};
 use crate::vfs::Errno;
 use crate::waitqueue::WaitQueue;
-use crate::{dhcp, pit, println, scheduler, tcp, virtio_net};
+use crate::{dhcp, pit, println, scheduler, tcp, time, virtio_net};
 
 /// Ağ yapılandırması: açılışta DHCP ile öğrenilir; DHCP yanıtı gelmezse QEMU kullanıcı modu ağının sabit değerleri kalır.
 #[derive(Clone, Copy)]
@@ -84,7 +84,7 @@ pub fn init() -> bool {
         "ag: virtio-net {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, ip {}.{}.{}.{}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], DEFAULT_CONFIG.ip[0], DEFAULT_CONFIG.ip[1], DEFAULT_CONFIG.ip[2], DEFAULT_CONFIG.ip[3]
     );
-    scheduler::spawn(netd);
+    NETD_ID.store(scheduler::spawn(netd), Ordering::Relaxed);
     dhcp::start();
     true
 }
@@ -93,19 +93,64 @@ pub fn info() -> Option<([u8; 6], Config)> {
     virtio_net::mac().map(|mac| (mac, config()))
 }
 
-fn netd() {
-    loop {
-        process_incoming();
-        tcp::tick();
-        scheduler::sleep(1);
+// ---- ağ iş parçacığı ve olay bildirimi ----
+
+static NETD_ID: AtomicU64 = AtomicU64::new(0);
+/// Alım kesmesi geldi, `netd` henüz toplamadı.
+static RX_PENDING: AtomicBool = AtomicBool::new(false);
+/// Ağ olayı (işlenen paket) bekleyen görevler (ping, ARP çözümü): `netd` paket işleyince uyandırılırlar.
+static NET_WAITERS: SpinLock<Vec<u64>> = SpinLock::new(Vec::new());
+
+/// Alım kesmesi işleyicisinden: `netd` uyuyorsa hemen uyandırılır; çalışıyorsa bayrak sayesinde uyumadan bir tur daha atar.
+pub fn on_interrupt() {
+    RX_PENDING.store(true, Ordering::Release);
+    let id = NETD_ID.load(Ordering::Relaxed);
+    if id != 0 {
+        scheduler::wake_sleeping(id);
     }
 }
 
-/// Kartın aldığı tüm çerçeveleri işler.
-pub fn process_incoming() {
-    for frame in virtio_net::poll() {
+/// En çok `ticks` vuruş uyur; `netd` bir paket işleyince erken uyanır.
+fn wait_for_activity(ticks: u64) {
+    wait_for_activity_unless(ticks, || false);
+}
+
+/// Bekleyenler listesine ÖNCE yazılır, koşul SONRA (kesmeler kapalıyken) denetlenir: koşulu sağlayan paketin işlenmesiyle
+/// uykuya dalma arasında yarış olmaz.
+fn wait_for_activity_unless(ticks: u64, done: impl Fn() -> bool) {
+    let id = scheduler::current_id();
+    NET_WAITERS.lock().push(id);
+    scheduler::sleep_unless(ticks, done);
+    NET_WAITERS.lock().retain(|&waiter| waiter != id);
+}
+
+fn notify_activity() {
+    let waiters = core::mem::take(&mut *NET_WAITERS.lock());
+    for id in waiters {
+        scheduler::wake_sleeping(id);
+    }
+}
+
+/// Kesme gelmişse hemen, gelmemişse en çok bir zamanlayıcı vuruşu sonra paketleri toplar (TCP zamanlayıcıları da
+/// her turda çalışır).
+fn netd() {
+    loop {
+        if process_incoming() > 0 {
+            notify_activity();
+        }
+        tcp::tick();
+        scheduler::sleep_unless(1, || RX_PENDING.swap(false, Ordering::AcqRel));
+    }
+}
+
+/// Kartın aldığı tüm çerçeveleri işler; işlenen çerçeve sayısını döndürür.
+pub fn process_incoming() -> usize {
+    let frames = virtio_net::poll();
+    let count = frames.len();
+    for frame in frames {
         handle_frame(&frame);
     }
+    count
 }
 
 fn handle_frame(frame: &[u8]) {
@@ -228,7 +273,7 @@ fn resolve(ip: [u8; 4]) -> Option<[u8; 6]> {
         if let Some(mac) = lookup(hop) {
             return Some(mac);
         }
-        scheduler::sleep(1);
+        wait_for_activity(1);
     }
     None
 }
@@ -323,23 +368,25 @@ fn handle_icmp(source: [u8; 4], packet: &[u8]) {
     }
 }
 
-/// `ip` adresine bir yankı isteği gönderir ve yanıtı bekler; dönen değer, geçen zamanlayıcı vuruşu sayısıdır
-/// (1 vuruş = 10 ms).
+/// `ip` adresine bir yankı isteği gönderir ve yanıtı bekler; dönen değer, geçen süredir (mikrosaniye, TSC ile ölçülür).
 pub fn ping(ip: [u8; 4], sequence: u16) -> Result<u64, Errno> {
     *PING_REPLY.lock() = None;
     let data: Vec<u8> = (0..32u8).collect();
     let request = icmp_packet(ICMP_ECHO_REQUEST, PING_IDENTIFIER, sequence, &data);
-    let start = pit::ticks();
+    let start_ticks = pit::ticks();
+    let start = time::micros();
     send_ip(ip, PROTOCOL_ICMP, &request)?;
-    while pit::ticks() - start < PING_TIMEOUT_TICKS {
-        process_incoming();
-        if *PING_REPLY.lock() == Some((ip, PING_IDENTIFIER, sequence)) {
-            return Ok(pit::ticks() - start);
+    // Yanıtı yalnızca ağ iş parçacığı (`netd`) işler; ping onun uyandırmasını bekler. Böylece ölçülen süre, paketin
+    // gelişinden `netd`'nin uyanıp işlemesine kadar geçen gecikmeyi (kesme: ~µs, yoklama: <= 10 ms) içerir.
+    let received = || *PING_REPLY.lock() == Some((ip, PING_IDENTIFIER, sequence));
+    while pit::ticks() - start_ticks < PING_TIMEOUT_TICKS {
+        if received() {
+            return Ok(time::micros() - start);
         }
         if scheduler::has_pending_signal() {
             return Err(EINTR);
         }
-        scheduler::sleep(1);
+        wait_for_activity_unless(1, received);
     }
     Err(ETIMEDOUT)
 }

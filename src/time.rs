@@ -83,3 +83,26 @@ pub fn now_with_nanos() -> (u64, u64) {
     let ticks = pit::ticks() - BOOT_TICKS.load(Ordering::Relaxed);
     (BOOT_UNIX.load(Ordering::Relaxed) + ticks / 100, (ticks % 100) * 10_000_000)
 }
+
+// ---- mikrosaniye saati (TSC) ----
+// TSC açılışta, zamanlayıcı testinin 1 saniyelik beklemesi sırasında PIT'e göre ölçülür. QEMU'da (TCG) TSC sanal saati izler.
+
+static TSC_PER_MICRO: AtomicU64 = AtomicU64::new(0);
+
+pub fn rdtsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// `tsc_delta` TSC adımı `ticks` PIT vuruşunda (100 Hz) geçtiyse, mikrosaniye başına adım sayısını kurar.
+pub fn set_tsc_rate(tsc_delta: u64, ticks: u64) {
+    let micros = ticks.max(1) * 10_000;
+    TSC_PER_MICRO.store((tsc_delta / micros).max(1), Ordering::Relaxed);
+}
+
+/// Açılıştan beri geçen mikrosaniye (TSC; kalibrasyondan önce PIT vuruşundan türetilen kaba değer).
+pub fn micros() -> u64 {
+    match TSC_PER_MICRO.load(Ordering::Relaxed) {
+        0 => pit::ticks() * 10_000,
+        rate => rdtsc() / rate,
+    }
+}

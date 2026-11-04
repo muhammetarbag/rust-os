@@ -58,6 +58,12 @@ impl Device {
         read32(self.bus, self.slot, self.function, 0x10 + index * 4)
     }
 
+    /// PCI yapılandırma alanındaki "kesme hattı" (0x3C, düşük bayt): aygıtın INTx kesmesinin PIC'te bağlandığı IRQ.
+    /// Aygıt yazılım tarafından atanmadıysa 0 ya da 0xFF olabilir.
+    pub fn interrupt_line(&self) -> u8 {
+        (read32(self.bus, self.slot, self.function, 0x3C) & 0xFF) as u8
+    }
+
     /// G/Ç alanı (bit 0) ve veriyolu yöneticiliği (bit 2, DMA için) açılır.
     pub fn enable_io_and_bus_master(&self) {
         let command = read32(self.bus, self.slot, self.function, 0x04);

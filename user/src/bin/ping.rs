@@ -6,7 +6,7 @@ use userland::{entry, ping, println, resolve, sleep};
 const TIMEOUT: i64 = -110;
 const UNREACHABLE: i64 = -113;
 
-/// `ping HOST [SAYI]` (HOST: IPv4 ya da DNS adı): ICMP yankı isteği gönderir. Süre 10 ms'lik zamanlayıcı vuruşlarıyla ölçülür.
+/// `ping HOST [SAYI]` (HOST: IPv4 ya da DNS adı): ICMP yankı isteği gönderir. Süre mikrosaniye hassasiyetiyle (TSC) ölçülür.
 fn main(args: &[&str]) -> i32 {
     let Some(host) = args.get(1) else {
         println!("kullanim: ping HOST [sayi]");
@@ -22,7 +22,7 @@ fn main(args: &[&str]) -> i32 {
         let result = ping(ip, sequence);
         if result >= 0 {
             replies += 1;
-            println!("{}.{}.{}.{} yanit verdi: sira={} sure<={} ms", ip[0], ip[1], ip[2], ip[3], sequence, (result + 1) * 10);
+            println!("{}.{}.{}.{} yanit verdi: sira={} sure={}.{:03} ms", ip[0], ip[1], ip[2], ip[3], sequence, result / 1000, result % 1000);
         } else if result == TIMEOUT {
             println!("sira={}: zaman asimi", sequence);
         } else if result == UNREACHABLE {

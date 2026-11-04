@@ -27,6 +27,8 @@ const SYS_NETDROP: u64 = 406;
 const SYS_DISKSTAT: u64 = 407;
 /// Bu OS'a özgü: çekirdek yığınında özyineleme (koruma sayfası testi).
 const SYS_KSTACK_TEST: u64 = 408;
+/// Bu OS'a özgü: ağ kartı kesmesini aç/kapat/sorgula.
+const SYS_NETIRQ: u64 = 409;
 const SYS_SOCKET: u64 = 41;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
@@ -479,6 +481,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_NETDROP => sysnet::sys_netdrop(a, b),
         SYS_DISKSTAT => sysfile::sys_diskstat(a, b),
         SYS_KSTACK_TEST => crate::kstack::overflow_test(a) as i64,
+        SYS_NETIRQ => sysnet::sys_netirq(a),
         SYS_TCSETPGRP => {
             tty::set_foreground(a);
             0

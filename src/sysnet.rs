@@ -132,18 +132,34 @@ pub fn sys_shutdown(fd: u64, how: u64) -> i64 {
     })())
 }
 
-/// `ping(ip, sıra)`: IPv4 adresi dört bayt olarak (bellek sırasıyla) bir u32'ye paketlenmiştir. Geçen zamanlayıcı
-/// vuruşu sayısını (10 ms) ya da negatif hata kodunu döndürür.
+/// `ping(ip, sıra)`: IPv4 adresi dört bayt olarak (bellek sırasıyla) bir u32'ye paketlenmiştir. Gidiş-dönüş süresini
+/// MİKROSANİYE olarak (en az 1) ya da negatif hata kodunu döndürür.
 pub fn sys_ping(ip: u64, sequence: u64) -> i64 {
-    result(net::ping((ip as u32).to_le_bytes(), sequence as u16).map(|ticks| ticks as i64))
+    result(net::ping((ip as u32).to_le_bytes(), sequence as u16).map(|micros| micros.max(1) as i64))
 }
 
-/// `netinfo(tampon)`: 28 bayt yazar: MAC (6), IP (4), ağ geçidi (4), DHCP bayrağı (1), dolgu (1), DNS (4),
-/// ağ maskesi (4), DHCP kira süresi (u32, saniye).
+/// Bu OS'a özgü `netirq(komut)`: 0 sorgula, 1 ağ kesmesini aç, 2 kapat (kapalıyken `netd` zamanlayıcı vuruşuyla
+/// yoklar). IRQ numarasını (kesme yoksa 0) döndürür.
+pub fn sys_netirq(command: u64) -> i64 {
+    match command {
+        0 => {}
+        1 => {
+            crate::virtio_net::set_interrupts_enabled(true);
+        }
+        2 => {
+            crate::virtio_net::set_interrupts_enabled(false);
+        }
+        _ => return EINVAL,
+    }
+    crate::virtio_net::irq_line().map_or(0, |line| line as i64)
+}
+
+/// `netinfo(tampon)`: 36 bayt yazar: MAC (6), IP (4), ağ geçidi (4), DHCP bayrağı (1), dolgu (1), DNS (4),
+/// ağ maskesi (4), DHCP kira süresi (u32, saniye), ağ kartı IRQ numarası (u32, 0 = yok), alım kesmesi sayısı (u32).
 pub fn sys_netinfo(buffer: u64) -> i64 {
     result((|| {
         let (mac, config) = net::info().ok_or(ENODEV)?;
-        let mut data = [0u8; 28];
+        let mut data = [0u8; 36];
         data[..6].copy_from_slice(&mac);
         data[6..10].copy_from_slice(&config.ip);
         data[10..14].copy_from_slice(&config.gateway);
@@ -151,6 +167,8 @@ pub fn sys_netinfo(buffer: u64) -> i64 {
         data[16..20].copy_from_slice(&config.dns);
         data[20..24].copy_from_slice(&config.netmask);
         data[24..28].copy_from_slice(&config.lease.to_le_bytes());
+        data[28..32].copy_from_slice(&(crate::virtio_net::irq_line().unwrap_or(0) as u32).to_le_bytes());
+        data[32..36].copy_from_slice(&(crate::virtio_net::interrupt_count() as u32).to_le_bytes());
         process::copy_to_user(buffer, &data).ok_or(EFAULT)?;
         Ok(0)
     })())
@@ -180,7 +198,7 @@ pub fn sys_setsockopt(fd: u64, level: u64, option: u64, value: u64, length: u64)
     })())
 }
 
-/// `netdrop(n, tampon)`: `n` != `u64::MAX` ise her n. TCP segmentini düşürmeye başlar (0 = kapat). `tampon` boş
+/// `netdrop(n, tampon)`: `n` != `u64::MAX` ise TCP segmentlerinin ortalama 1/n'ini (sözde rastgele) düşürmeye başlar (0 = kapat). `tampon` boş
 /// değilse 8 bayt yazar: yeniden gönderim sayısı (u32) ve düşürülen segment sayısı (u32).
 pub fn sys_netdrop(every: u64, buffer: u64) -> i64 {
     result((|| {

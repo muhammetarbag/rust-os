@@ -27,6 +27,7 @@ pub const SYS_PING: u64 = 404;
 pub const SYS_NETINFO: u64 = 405;
 pub const SYS_NETDROP: u64 = 406;
 pub const SYS_DISKSTAT: u64 = 407;
+pub const SYS_NETIRQ: u64 = 409;
 pub const SYS_SOCKET: u64 = 41;
 pub const SYS_SENDTO: u64 = 44;
 pub const SYS_RECVFROM: u64 = 45;
@@ -300,11 +301,14 @@ pub struct NetInfo {
     pub dhcp: bool,
     /// DHCP kira süresi (saniye).
     pub lease: u32,
+    /// Ağ kartının PIC IRQ numarası (0: kesme yok, yoklama) ve şimdiye dek alınan kesme sayısı.
+    pub irq: u32,
+    pub interrupts: u32,
 }
 
 /// Ağ yapılandırması; ağ kartı yoksa `None`.
 pub fn netinfo() -> Option<NetInfo> {
-    let mut data = [0u8; 28];
+    let mut data = [0u8; 36];
     if syscall(SYS_NETINFO, data.as_mut_ptr() as u64, 0, 0) < 0 {
         return None;
     }
@@ -316,7 +320,14 @@ pub fn netinfo() -> Option<NetInfo> {
         dns: data[16..20].try_into().ok()?,
         netmask: data[20..24].try_into().ok()?,
         lease: u32::from_le_bytes(data[24..28].try_into().ok()?),
+        irq: u32::from_le_bytes(data[28..32].try_into().ok()?),
+        interrupts: u32::from_le_bytes(data[32..36].try_into().ok()?),
     })
+}
+
+/// Ağ kartı kesmesini denetler: `komut` 0 sorgula, 1 aç, 2 kapat. IRQ numarasını (kesme yoksa 0) döndürür.
+pub fn netirq(command: u64) -> i64 {
+    syscall(SYS_NETIRQ, command, 0, 0)
 }
 
 /// `SO_RCVTIMEO`: bloklayan alma çağrıları `ticks` vuruştan (10 ms) sonra -11 (EAGAIN) döner; 0 = sınırsız.

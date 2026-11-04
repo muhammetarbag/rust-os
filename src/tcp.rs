@@ -46,16 +46,18 @@ static LISTENERS: SpinLock<Vec<Arc<Listener>>> = SpinLock::new(Vec::new());
 static NEXT_PORT: AtomicU16 = AtomicU16::new(FIRST_EPHEMERAL_PORT);
 static ISS_COUNTER: AtomicU32 = AtomicU32::new(0x1234_5678);
 
-// Test düğmesi: her N. TCP segmenti (gelen ve giden) düşürülür; sayaçlar yeniden gönderimi gösterir.
+// Test düğmesi: TCP segmentleri (gelen ve giden) ortalama her N'de bir düşürülür; sayaçlar yeniden gönderimi gösterir.
+// Kayıp sabit tohumlu sözde rastgeledir: kesinlikle periyodik (her N. olay) bir desen, olay sırası sabitlendiğinde aynı
+// segmenti her yeniden gönderimde düşürüp bağlantıyı dakikalarca kilitleyebiliyordu (gerçek ağlarda kayıp rastgeledir).
 static LOSS_EVERY: AtomicU32 = AtomicU32::new(0);
-static LOSS_COUNTER: AtomicU32 = AtomicU32::new(0);
+static LOSS_STATE: AtomicU32 = AtomicU32::new(0x2545_F491);
 static RETRANSMITS: AtomicU32 = AtomicU32::new(0);
 static DROPPED: AtomicU32 = AtomicU32::new(0);
 
 /// `every` > 0 ise her `every`. TCP segmenti düşürülür (0: kapalı).
 pub fn set_loss(every: u32) {
     LOSS_EVERY.store(every, Ordering::Relaxed);
-    LOSS_COUNTER.store(0, Ordering::Relaxed);
+    LOSS_STATE.store(0x2545_F491, Ordering::Relaxed);
 }
 
 /// (yeniden gönderim sayısı, düşürülen segment sayısı)
@@ -68,7 +70,13 @@ fn lose() -> bool {
     if every == 0 {
         return false;
     }
-    let lost = LOSS_COUNTER.fetch_add(1, Ordering::Relaxed) % every == every - 1;
+    // xorshift32; düşük bitler yerine yüksek bitler kullanılır
+    let mut state = LOSS_STATE.load(Ordering::Relaxed);
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    LOSS_STATE.store(state, Ordering::Relaxed);
+    let lost = (state >> 8) % every == 0;
     if lost {
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
