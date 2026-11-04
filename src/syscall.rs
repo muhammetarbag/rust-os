@@ -56,6 +56,14 @@ pub const EPIPE: i64 = -32;
 pub const ENAMETOOLONG: i64 = -36;
 pub const ENOSYS: i64 = -38;
 pub const ENOTEMPTY: i64 = -39;
+pub const ENOTSOCK: i64 = -88;
+pub const EMSGSIZE: i64 = -90;
+pub const ESOCKTNOSUPPORT: i64 = -94;
+pub const EAFNOSUPPORT: i64 = -97;
+pub const EADDRINUSE: i64 = -98;
+pub const ENODEV: i64 = -19;
+pub const ETIMEDOUT: i64 = -110;
+pub const EHOSTUNREACH: i64 = -113;
 
 // SYSCALL yığını değiştirmez: kullanıcı rsp'sini kaydedip görevin kernel yığınına geçeriz.
 // Tek çekirdek ve giriş boyunca kesmeler kapalı olduğundan bu iki statik yeterlidir.

@@ -12,7 +12,7 @@ PROMPT = rb"sh:/[^\n$]*\$ "
 
 
 class Shell:
-    def __init__(self, boot_timeout=300, fresh_disk=False):
+    def __init__(self, boot_timeout=300, fresh_disk=False, env=None):
         self.failures = 0
         if fresh_disk:
             # Her testte aynı başlangıç: ext2 imajını sil, run.sh yeniden oluşturur
@@ -20,7 +20,9 @@ class Shell:
             if os.path.exists(disk):
                 os.remove(disk)
         self.buffer = b""
-        self.proc = subprocess.Popen(["./run.sh"], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.proc = subprocess.Popen(
+            ["./run.sh"], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, **(env or {}))
+        )
         print("QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...", flush=True)
         self.wait_for(rb"RustOS kabugu", boot_timeout)
         self.wait_for(rb"sh:/\$ ", 10)

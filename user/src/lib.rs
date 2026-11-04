@@ -22,6 +22,12 @@ pub const SYS_KILL: u64 = 62;
 pub const SYS_SETPGID: u64 = 109;
 pub const SYS_TCSETPGRP: u64 = 402;
 pub const SYS_MEMINFO: u64 = 403;
+pub const SYS_PING: u64 = 404;
+pub const SYS_NETINFO: u64 = 405;
+pub const SYS_SOCKET: u64 = 41;
+pub const SYS_SENDTO: u64 = 44;
+pub const SYS_RECVFROM: u64 = 45;
+pub const SYS_BIND: u64 = 49;
 pub const SYS_GETCWD: u64 = 79;
 pub const SYS_CHDIR: u64 = 80;
 pub const SYS_MKDIR: u64 = 83;
@@ -122,6 +128,97 @@ pub fn syscall4(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
 
 pub fn syscall(number: u64, a: u64, b: u64, c: u64) -> i64 {
     syscall4(number, a, b, c, 0)
+}
+
+/// Altı argümanlı sistem çağrısı (rdi, rsi, rdx, r10, r8, r9).
+pub fn syscall6(number: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+    let result: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number as i64 => result,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("r10") d,
+            in("r8") e,
+            in("r9") f,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    result
+}
+
+/// "a.b.c.d" biçimindeki IPv4 adresini ayrıştırır.
+pub fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
+    let mut address = [0u8; 4];
+    let mut parts = text.split('.');
+    for byte in address.iter_mut() {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 || !part.bytes().all(|digit| digit.is_ascii_digit()) {
+            return None;
+        }
+        *byte = part.parse::<u16>().ok().filter(|&value| value <= 255)? as u8;
+    }
+    if parts.next().is_some() { None } else { Some(address) }
+}
+
+fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 16] {
+    let mut address = [0u8; 16];
+    address[..2].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
+    address[2..4].copy_from_slice(&port.to_be_bytes());
+    address[4..8].copy_from_slice(&ip);
+    address
+}
+
+/// Yeni bir UDP soketi (dosya tanımlayıcısı ya da negatif hata kodu).
+pub fn socket_udp() -> i64 {
+    syscall(SYS_SOCKET, 2, 2, 0)
+}
+
+pub fn bind_udp(fd: u64, port: u16) -> i64 {
+    let address = sockaddr([0; 4], port);
+    syscall(SYS_BIND, fd, address.as_ptr() as u64, address.len() as u64)
+}
+
+pub fn sendto_udp(fd: u64, ip: [u8; 4], port: u16, data: &[u8]) -> i64 {
+    let address = sockaddr(ip, port);
+    syscall6(SYS_SENDTO, fd, data.as_ptr() as u64, data.len() as u64, 0, address.as_ptr() as u64, address.len() as u64)
+}
+
+/// Bir datagram bekler (bloklar). Döndürür: alınan bayt sayısı (ya da negatif hata); gönderen `from`'a yazılır.
+pub fn recvfrom_udp(fd: u64, buffer: &mut [u8], from: &mut ([u8; 4], u16)) -> i64 {
+    let mut address = [0u8; 16];
+    let mut length = 16u32;
+    let result = syscall6(
+        SYS_RECVFROM,
+        fd,
+        buffer.as_mut_ptr() as u64,
+        buffer.len() as u64,
+        0,
+        address.as_mut_ptr() as u64,
+        &mut length as *mut u32 as u64,
+    );
+    if result >= 0 {
+        *from = ([address[4], address[5], address[6], address[7]], u16::from_be_bytes([address[2], address[3]]));
+    }
+    result
+}
+
+/// ICMP yankı isteği; geçen zamanlayıcı vuruşunu (10 ms) ya da negatif hata kodunu döndürür.
+pub fn ping(ip: [u8; 4], sequence: u16) -> i64 {
+    syscall(SYS_PING, u32::from_le_bytes(ip) as u64, sequence as u64, 0)
+}
+
+/// (MAC, kendi IP, ağ geçidi); ağ kartı yoksa `None`.
+pub fn netinfo() -> Option<([u8; 6], [u8; 4], [u8; 4])> {
+    let mut data = [0u8; 16];
+    if syscall(SYS_NETINFO, data.as_mut_ptr() as u64, 0, 0) < 0 {
+        return None;
+    }
+    Some((data[..6].try_into().ok()?, data[6..10].try_into().ok()?, data[10..14].try_into().ok()?))
 }
 
 /// `path`'i NUL ile bitirip bir yığın tamponuna koyar ve işaretçiyle çağırır.

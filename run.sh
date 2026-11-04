@@ -77,5 +77,7 @@ exec qemu-system-x86_64 \
     -drive format=raw,file=fat:rw:"$ESP" \
     -drive if=none,id=disk0,format=raw,file="$DISK" \
     -device virtio-blk-pci,drive=disk0,disable-modern=on \
+    -netdev user,id=net0${QEMU_NETDEV_EXTRA:-} \
+    -device virtio-net-pci,netdev=net0,disable-modern=on \
     ${QEMU_EXTRA:-} \
     "${EXTRA[@]}"

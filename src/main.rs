@@ -19,6 +19,7 @@ mod initrd;
 mod keyboard;
 mod linux;
 mod memtest;
+mod net;
 mod pci;
 mod pic;
 mod pipe;
@@ -33,10 +34,12 @@ mod serial;
 mod sync;
 mod syscall;
 mod sysfile;
+mod sysnet;
 mod tarfs;
 mod tty;
 mod usertest;
 mod vfs;
+mod virtio_net;
 mod vmm;
 mod waitqueue;
 
@@ -81,6 +84,7 @@ pub extern "C" fn _start() -> ! {
 
     vfs::init();
     scheduler::init();
+    net::init();
     cpu::enable_interrupts();
     while pit::ticks() < TIMER_HZ as u64 {
         cpu::halt();

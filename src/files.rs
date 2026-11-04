@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::sync::SpinLock;
-use crate::syscall::{EBADF, EINVAL, EMFILE, ENOTDIR, ESPIPE};
+use crate::syscall::{EBADF, EINVAL, EMFILE, ENOTDIR, ENOTSOCK, ESPIPE};
 use crate::vfs::{Errno, Kind, Resolved, Stat};
 use crate::{print, tty};
 
@@ -34,6 +34,18 @@ pub trait Handle: Send + Sync {
     /// Terminal mi? (`isatty`, `ioctl` için)
     fn is_tty(&self) -> bool {
         false
+    }
+
+    // Soket işlemleri: yalnızca ağ soketleri uygular, diğer nesneler `ENOTSOCK` döndürür.
+    fn bind(&self, _port: u16) -> Result<(), Errno> {
+        Err(ENOTSOCK)
+    }
+    fn send_to(&self, _ip: [u8; 4], _port: u16, _data: &[u8]) -> Result<usize, Errno> {
+        Err(ENOTSOCK)
+    }
+    /// (alınan bayt, gönderenin IP adresi, gönderenin portu)
+    fn recv_from(&self, _buffer: &mut [u8]) -> Result<(usize, [u8; 4], u16), Errno> {
+        Err(ENOTSOCK)
     }
 }
 

@@ -9,7 +9,7 @@ use crate::scheduler;
 use crate::syscall::{self, EBADF, EFAULT, EINVAL, ENOMEM, ENOSYS, ESRCH, SyscallFrame};
 use crate::vfs::{self, Errno};
 use crate::vmm::{self, AddressSpace};
-use crate::{boot, pit, pmm, process, sysfile, tty};
+use crate::{boot, pit, pmm, process, sysfile, sysnet, tty};
 
 const SYS_KILL: u64 = 62;
 const SYS_SETPGID: u64 = 109;
@@ -18,6 +18,13 @@ const SYS_GETPGRP: u64 = 111;
 const SYS_TCSETPGRP: u64 = 402;
 /// Bu OS'a özgü: boş fiziksel çerçeve sayısını döndürür (testler için).
 const SYS_MEMINFO: u64 = 403;
+/// Bu OS'a özgü: ağ geçidine/bir IPv4 adresine ICMP yankı isteği gönderir (404) ve ağ bilgisini verir (405).
+const SYS_PING: u64 = 404;
+const SYS_NETINFO: u64 = 405;
+const SYS_SOCKET: u64 = 41;
+const SYS_SENDTO: u64 = 44;
+const SYS_RECVFROM: u64 = 45;
+const SYS_BIND: u64 = 49;
 const SYS_FCNTL: u64 = 72;
 const SYS_ACCESS: u64 = 21;
 const SYS_MMAP: u64 = 9;
@@ -422,6 +429,12 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_SETPGID => result(scheduler::set_pgid(a, b).map(|()| 0)),
         SYS_GETPGRP => scheduler::current_pgid() as i64,
         SYS_MEMINFO => pmm::free_frames() as i64,
+        SYS_SOCKET => sysnet::sys_socket(a, b),
+        SYS_SENDTO => sysnet::sys_sendto(a, b, c, e, f),
+        SYS_RECVFROM => sysnet::sys_recvfrom(a, b, c, e, f),
+        SYS_BIND => sysnet::sys_bind(a, b, c),
+        SYS_PING => sysnet::sys_ping(a, b),
+        SYS_NETINFO => sysnet::sys_netinfo(a),
         SYS_TCSETPGRP => {
             tty::set_foreground(a);
             0
