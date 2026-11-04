@@ -12,13 +12,14 @@ Linux sistem çağrı uyumluluğu (musl ile derlenmiş statik C programları ça
 Kalıcı disk de var: virtio-blk + ext2, `/data` altında; `target/disk.img` yeniden başlatmalar arasında korunur.
 Çıktı hem seri porta hem ekrandaki yazı konsoluna (framebuffer) gider; giriş seri terminalden ya da PS/2 klavyeden.
 `python3 -I tools/screenshot.py "ls /bin"` ekran görüntüsü alır (`target/screen.png`).
-Ctrl-C çalışan komutu durdurur (süreç grupları ve sinyaller; kullanıcı sinyal işleyicileri henüz yok).
-Kabukta arka plan işleri var: `sleep 10 &`, `jobs`, `fg`.
+Sinyaller tam: `signal`/`sigaction` işleyicileri (musl ile çalışır), maske, `alarm`/`setitimer`, SIGSEGV işleyicisi, SIGPIPE/SIGCHLD.
+Ctrl-C çalışan komutu durdurur (ya da programın işleyicisini çağırır), Ctrl-Z durdurur.
+Kabukta iş denetimi var: `sleep 10 &`, `jobs`, `fg`, `bg`, Ctrl-Z.
 `fork` copy-on-write (sayfalar paylaşılır, ilk yazmada kopyalanır).
 Ağ var: virtio-net, ARP/IPv4/ICMP/UDP (`ping`, UDP soketleri; QEMU kullanıcı modu ağı, guest 10.0.2.15): `ifconfig`, `ping 10.0.2.2`, `udpecho`, `udpsend`.
 TCP de var (el sıkışma, pencere, yeniden gönderim, FIN/RST; `SOCK_STREAM` soketleri): `nc`, `wget http://IP[:PORT]/yol [DOSYA]`, `httpd PORT`, `sum`.
 Adres, ağ geçidi ve DNS açılışta DHCP ile öğrenilir; `nslookup AD`, `wget`/`nc`/`ping` ad kabul eder (DNS sunucusu `/tmp/resolv.conf` ile değiştirilebilir).
-Henüz yok: kullanıcı sinyal işleyicileri, çok çekirdek.
+Henüz yok: çok çekirdek.
 
 ## Çalıştırma
 
@@ -47,6 +48,8 @@ python3 -I tests/jobs_test.py    # arka plan işleri, /dev/null
 python3 -I tests/net_test.py     # ağ: ping, UDP (ana makine <-> guest)
 python3 -I tests/tcp_test.py     # TCP: wget/nc/httpd, pencere yönetimi, paket kaybı (`netdrop`)
 python3 -I tests/dhcp_test.py    # DHCP (farklı alt ağ) ve DNS (sahte sunucu), adla bağlanma
+python3 -I tests/sigh_test.py    # kullanıcı sinyal işleyicileri (musl c-sigdemo)
+python3 -I tests/jobctl_test.py  # Ctrl-Z, bg/fg, SIGSTOP/SIGCONT
 ```
 
 ## Dizin yapısı

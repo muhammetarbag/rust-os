@@ -217,6 +217,7 @@ pub fn set_kernel_stack(top: u64) {
 extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
     // Giriş kesmeler kapalıyken yapılır; kernel yığınına geçtikten sonra güvenle açabiliriz.
     cpu::enable_interrupts();
+    let number = frame.rax;
     let result: i64 = match frame.rax {
         SYS_READ => sysfile::sys_read(frame.rdi, frame.rsi, frame.rdx),
         SYS_WRITE => sysfile::sys_write(frame.rdi, frame.rsi, frame.rdx),
@@ -238,12 +239,23 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         SYS_EXECVE => process::exec(frame, frame.rdi, frame.rsi),
         SYS_WAIT4 => process::wait4(frame.rdi as i64, frame.rsi, frame.rdx),
         SYS_SLEEP => {
+            let start = crate::pit::ticks();
             scheduler::sleep(frame.rdi);
-            0
+            if scheduler::has_pending_signal() {
+                // Sinyalle bölündü: kalan süre bir sonraki (yeniden başlatılan) çağrıya argüman olur.
+                frame.rdi = frame.rdi.saturating_sub(crate::pit::ticks() - start);
+                EINTR
+            } else {
+                0
+            }
         }
         _ => linux::handle(frame),
     };
     frame.rax = result as u64;
-    // Ring 3'e dönmeden önce bekleyen sinyal varsa süreç burada sonlandırılır.
-    scheduler::exit_if_signaled();
+    // Ring 3'e dönmeden önce bekleyen sinyaller uygulanır (işleyici çağrılır, süreç durdurulur ya da sonlandırılır).
+    if scheduler::has_pending_signal() {
+        let mut regs = crate::signal::SigRegs::from_syscall(frame);
+        crate::signal::deliver_pending(&mut regs, Some((number, result)));
+        regs.apply_to_syscall(frame);
+    }
 }

@@ -46,7 +46,7 @@ impl Handle for PipeReader {
             return Ok(0);
         }
         let mut count = 0;
-        self.0.waiters.wait_until(|| {
+        let satisfied = self.0.waiters.wait_until(|| {
             let mut state = self.0.state.lock();
             if !state.buffer.is_empty() {
                 while count < buffer.len() {
@@ -63,6 +63,9 @@ impl Handle for PipeReader {
                 state.writers == 0
             }
         });
+        if !satisfied {
+            return Err(crate::syscall::EINTR); // sinyalle bölündü (0 bayt dosya sonu olurdu)
+        }
         if count > 0 {
             self.0.waiters.wake_all();
         }
@@ -87,7 +90,7 @@ impl Handle for PipeWriter {
         Ok(Stat { kind: Kind::Fifo, size: 0 })
     }
 
-    /// Tamamı yazılana kadar bekler. Okuyucu kalmadıysa `EPIPE` döner (sinyal altyapısı yok).
+    /// Tamamı yazılana kadar bekler. Okuyucu kalmadıysa `EPIPE` döner ve yazana SIGPIPE gönderilir.
     fn write(&self, buffer: &[u8]) -> Result<usize, Errno> {
         let mut written = 0;
         let mut broken = false;
@@ -111,6 +114,9 @@ impl Handle for PipeWriter {
             if !satisfied {
                 break; // sinyalle bölündü: o ana kadar yazılanı döndür
             }
+        }
+        if broken {
+            crate::scheduler::raise_signal_self(crate::scheduler::SIGPIPE); // varsayılan eylem: sonlandır
         }
         if broken && written == 0 { Err(EPIPE) } else { Ok(written) }
     }

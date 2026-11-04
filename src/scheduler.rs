@@ -64,6 +64,8 @@ enum State {
     Sleeping(u64),
     /// `wait` içinde bir çocuğun bitmesini bekliyor.
     Blocked,
+    /// Durdurma sinyali (SIGSTOP/SIGTSTP...) aldı; SIGCONT gelene kadar çalışmaz.
+    Stopped,
     /// Süreç bitti, çıkış kodu ebeveyn `wait` edene kadar saklanıyor.
     Zombie(i32),
     Dead,
@@ -84,16 +86,86 @@ struct Task {
     fpu: Box<FpuState>,
     /// Süreç grubu (0 = henüz atanmadı; `add` görevin kendi kimliğini verir).
     pgid: u64,
-    /// Teslim edilmeyi bekleyen sinyal numarası (0 = yok).
-    pending_signal: i32,
+    /// Bekleyen sinyaller, maske, işleyiciler, alarm.
+    sig: SignalState,
 }
 
-/// Sinyal numaraları Linux ile aynıdır. Her sinyalin varsayılan eylemi sonlandırmadır (işleyici
-/// kaydı henüz yok); `SIGCHLD` ve `SIGWINCH` yok sayılır.
+/// Sinyal numaraları Linux ile aynıdır.
 pub const SIGINT: i32 = 2;
-const SIGCHLD: i32 = 17;
+pub const SIGKILL: i32 = 9;
+pub const SIGSEGV: i32 = 11;
+pub const SIGPIPE: i32 = 13;
+pub const SIGALRM: i32 = 14;
+pub const SIGCHLD: i32 = 17;
+pub const SIGCONT: i32 = 18;
+pub const SIGSTOP: i32 = 19;
+pub const SIGTSTP: i32 = 20;
+const SIGURG: i32 = 23;
 const SIGWINCH: i32 = 28;
-const MAX_SIGNAL: i32 = 64;
+pub const MAX_SIGNAL: i32 = 64;
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+
+const fn signal_bit(signal: i32) -> u64 {
+    1u64 << (signal - 1)
+}
+const STOP_SIGNALS: u64 = signal_bit(SIGSTOP) | signal_bit(SIGTSTP) | signal_bit(21) | signal_bit(22);
+const UNBLOCKABLE: u64 = signal_bit(SIGKILL) | signal_bit(SIGSTOP);
+
+/// Çekirdeğin `struct sigaction`'ı (x86_64): işleyici, bayraklar, geri dönüş trambolini, işleyici sırasında bloklanacaklar.
+#[derive(Clone, Copy, Default)]
+pub struct SigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+/// Sürecin sinyal durumu. Bit `n-1`, `n` numaralı sinyaldir.
+#[derive(Clone)]
+pub struct SignalState {
+    pending: u64,
+    blocked: u64,
+    actions: [SigAction; MAX_SIGNAL as usize + 1],
+    /// Son hata sinyalinin adresi (`siginfo.si_addr`).
+    fault_addr: u64,
+    /// `alarm`/`setitimer`: SIGALRM'in geleceği vuruş ve (varsa) yinelenme aralığı (vuruş).
+    alarm_at: Option<u64>,
+    alarm_interval: u64,
+    /// Durdurulduysa hangi sinyalle; `stop_reported`: ebeveyne `wait4(WUNTRACED)` ile bildirildi mi.
+    stop_signal: i32,
+    stop_reported: bool,
+}
+
+impl SignalState {
+    fn new() -> Self {
+        Self {
+            pending: 0,
+            blocked: 0,
+            actions: [SigAction::default(); MAX_SIGNAL as usize + 1],
+            fault_addr: 0,
+            alarm_at: None,
+            alarm_interval: 0,
+            stop_signal: 0,
+            stop_reported: false,
+        }
+    }
+
+    /// `fork`: işleyiciler ve maske miras kalır; bekleyen sinyaller ve alarm kalmaz.
+    fn fork_copy(&self) -> Self {
+        Self { pending: 0, alarm_at: None, alarm_interval: 0, fault_addr: 0, stop_signal: 0, stop_reported: false, ..self.clone() }
+    }
+
+    /// Maskelenmemiş bekleyen sinyal var mı?
+    fn deliverable(&self) -> bool {
+        self.pending & !self.blocked != 0
+    }
+}
+
+/// Varsayılan eylemi "yok say" olan sinyaller.
+pub fn default_ignored(signal: i32) -> bool {
+    matches!(signal, SIGCHLD | SIGCONT | SIGURG | SIGWINCH)
+}
 
 /// Bir sürecin kullanıcı alanı bellek durumu: `brk` yığını, anonim `mmap` bölgesi ve
 /// iş parçacığı yerel depolaması için FS tabanı (`arch_prctl`).
@@ -188,7 +260,7 @@ pub fn init() {
             memory: UserMemory::new(0),
             fpu: FpuState::new_default(),
             pgid: BOOT_TASK_ID,
-            pending_signal: 0,
+            sig: SignalState::new(),
         }));
     }
     spawn_thread(idle_loop, true);
@@ -227,7 +299,7 @@ fn spawn_thread(entry: fn(), idle: bool) -> u64 {
         memory: UserMemory::new(0),
         fpu: FpuState::new_default(),
         pgid: 0,
-        pending_signal: 0,
+        sig: SignalState::new(),
     })
 }
 
@@ -244,7 +316,11 @@ pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame
         core::ptr::copy_nonoverlapping(switch_frame.as_ptr(), rsp as *mut u64, switch_frame.len());
     }
 
-    SCHEDULER.lock().add(Task {
+    let mut scheduler = SCHEDULER.lock();
+    let sig = parent
+        .and_then(|parent| scheduler.tasks.iter().find(|task| task.id == parent))
+        .map_or_else(SignalState::new, |task| task.sig.fork_copy());
+    scheduler.add(Task {
         id: 0,
         state: State::Ready,
         rsp,
@@ -258,7 +334,7 @@ pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame
         memory,
         fpu: FpuState::new_default(),
         pgid,
-        pending_signal: 0,
+        sig,
     })
 }
 
@@ -322,6 +398,7 @@ pub fn exit_process(code: i32) -> ! {
                 if scheduler.tasks[parent_index].state == State::Blocked {
                     scheduler.tasks[parent_index].state = State::Ready;
                 }
+                deliver(&mut scheduler.tasks[parent_index], SIGCHLD);
             }
             None => scheduler.tasks[index].state = State::Dead,
         }
@@ -333,15 +410,24 @@ pub fn exit_process(code: i32) -> ! {
 /// Bir çocuk sürecin bitmesini bekler. `target` verilmezse herhangi bir çocuk olur.
 /// Döndürdüğü (pid, çıkış kodu); çocuk bundan sonra serbest bırakılır.
 pub fn wait(target: Option<u64>) -> Result<(u64, i32), WaitError> {
-    wait_inner(target, true).map(|finished| finished.expect("bloklayan wait sonuc vermeliydi"))
+    match wait_inner(target, true, false)?.expect("bloklayan wait sonuc vermeliydi") {
+        (pid, ChildEvent::Exited(code)) => Ok((pid, code)),
+        (_, ChildEvent::Stopped(_)) => unreachable!("WUNTRACED olmadan durma bildirilmez"),
+    }
 }
 
-/// `wait`'in bloklamayan hali (WNOHANG): bitmiş çocuk yoksa ama çalışan çocuk varsa `Ok(None)`.
-pub fn try_wait(target: Option<u64>) -> Result<Option<(u64, i32)>, WaitError> {
-    wait_inner(target, false)
+/// Çocuğun başına gelen olay: çıkış kodu ya da durdurma sinyali.
+pub enum ChildEvent {
+    Exited(i32),
+    Stopped(i32),
 }
 
-fn wait_inner(target: Option<u64>, block: bool) -> Result<Option<(u64, i32)>, WaitError> {
+/// `wait4` için: `untraced` ise durdurulmuş (henüz bildirilmemiş) çocuklar da bir olaydır (WUNTRACED).
+pub fn wait_event(target: Option<u64>, block: bool, untraced: bool) -> Result<Option<(u64, ChildEvent)>, WaitError> {
+    wait_inner(target, block, untraced)
+}
+
+fn wait_inner(target: Option<u64>, block: bool, untraced: bool) -> Result<Option<(u64, ChildEvent)>, WaitError> {
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::disable_interrupts();
     let result = loop {
@@ -350,6 +436,7 @@ fn wait_inner(target: Option<u64>, block: bool) -> Result<Option<(u64, i32)>, Wa
             let me = scheduler.current;
             let mut has_child = false;
             let mut finished = None;
+            let mut stopped = None;
             for (index, task) in scheduler.tasks.iter().enumerate() {
                 if task.parent == Some(me) && target.is_none_or(|pid| pid == task.id) {
                     has_child = true;
@@ -357,13 +444,20 @@ fn wait_inner(target: Option<u64>, block: bool) -> Result<Option<(u64, i32)>, Wa
                         finished = Some((index, code));
                         break;
                     }
+                    if untraced && task.state == State::Stopped && !task.sig.stop_reported && stopped.is_none() {
+                        stopped = Some((index, task.sig.stop_signal));
+                    }
                 }
             }
             if let Some((index, code)) = finished {
                 let pid = scheduler.tasks[index].id;
                 scheduler.tasks[index].state = State::Dead;
                 scheduler.tasks[index].parent = None;
-                break Ok(Some((pid, code)));
+                break Ok(Some((pid, ChildEvent::Exited(code))));
+            }
+            if let Some((index, signal)) = stopped {
+                scheduler.tasks[index].sig.stop_reported = true;
+                break Ok(Some((scheduler.tasks[index].id, ChildEvent::Stopped(signal))));
             }
             if !has_child {
                 break Err(WaitError::NoSuchChild);
@@ -372,7 +466,7 @@ fn wait_inner(target: Option<u64>, block: bool) -> Result<Option<(u64, i32)>, Wa
                 break Ok(None);
             }
             let index = scheduler.index_of(me);
-            if scheduler.tasks[index].pending_signal != 0 {
+            if scheduler.tasks[index].sig.deliverable() {
                 break Err(WaitError::Interrupted);
             }
             scheduler.tasks[index].state = State::Blocked;
@@ -399,7 +493,7 @@ pub fn sleep(ticks: u64) {
     {
         let mut scheduler = SCHEDULER.lock();
         let index = scheduler.index_of(scheduler.current);
-        if scheduler.tasks[index].pending_signal != 0 {
+        if scheduler.tasks[index].sig.deliverable() {
             drop(scheduler);
             if interrupts_were_enabled {
                 cpu::enable_interrupts();
@@ -440,12 +534,28 @@ pub fn set_pgid(pid: u64, pgid: u64) -> Result<(), Errno> {
 }
 
 fn deliver(task: &mut Task, signal: i32) {
-    if signal == SIGCHLD || signal == SIGWINCH {
+    if !(1..=MAX_SIGNAL).contains(&signal) {
         return;
     }
-    task.pending_signal = signal;
+    if signal == SIGCONT {
+        // Devam: bekleyen durdurma sinyalleri silinir, durdurulmuş süreç hazır olur.
+        task.sig.pending &= !STOP_SIGNALS;
+        if task.state == State::Stopped {
+            task.state = State::Ready;
+        }
+    }
+    if STOP_SIGNALS & signal_bit(signal) != 0 {
+        task.sig.pending &= !signal_bit(SIGCONT);
+    }
+    let handler = task.sig.actions[signal as usize].handler;
+    let ignored = signal != SIGKILL && signal != SIGSTOP && (handler == SIG_IGN || (handler == SIG_DFL && default_ignored(signal)));
+    if ignored {
+        return;
+    }
+    task.sig.pending |= signal_bit(signal);
     // Uyuyan ya da bir şey bekleyen süreç uyandırılır; bekleme döngüleri bekleyen sinyali görüp erken döner.
-    if matches!(task.state, State::Blocked | State::Sleeping(_)) {
+    // Durdurulmuş süreç yalnızca SIGKILL ile uyandırılır (SIGCONT yukarıda ele alındı).
+    if matches!(task.state, State::Blocked | State::Sleeping(_)) || (task.state == State::Stopped && signal == SIGKILL) {
         task.state = State::Ready;
     }
 }
@@ -480,22 +590,151 @@ pub fn send_signal_group(pgid: u64, signal: i32) -> usize {
     count
 }
 
+/// Maskelenmemiş, teslim edilmeyi bekleyen bir sinyal var mı? Bekleyen çağrılar bunu görünce `EINTR` ile erken döner.
 pub fn has_pending_signal() -> bool {
     let scheduler = SCHEDULER.lock();
     let index = scheduler.index_of(scheduler.current);
-    scheduler.tasks[index].pending_signal != 0
+    scheduler.tasks[index].sig.deliverable()
 }
 
-/// Çağıran sürecin bekleyen bir sinyali varsa süreci sonlandırır (çıkış kodu 128 + sinyal).
-/// Ring 3'e dönmeden hemen önce çağrılır: syscall sonu ve kullanıcı kodunu bölen kesmelerin sonu.
-pub fn exit_if_signaled() {
-    let signal = {
+/// Bekleyen en küçük numaralı (maskelenmemiş) sinyali alır ve bekleyenlerden siler:
+/// (sinyal, eylemi, hata adresi, şimdiki maske).
+pub fn take_pending_signal() -> Option<(i32, SigAction, u64, u64)> {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    let sig = &mut scheduler.tasks[index].sig;
+    let ready = sig.pending & !sig.blocked;
+    if ready == 0 {
+        return None;
+    }
+    let signal = ready.trailing_zeros() as i32 + 1;
+    sig.pending &= !signal_bit(signal);
+    Some((signal, sig.actions[signal as usize], sig.fault_addr, sig.blocked))
+}
+
+/// İşleyici çağrılırken: işleyicinin maskesi ve (SA_NODEFER yoksa) sinyalin kendisi bloklanır; SA_RESETHAND varsa varsayılana dönülür.
+pub fn enter_handler(signal: i32, nodefer: bool, resethand: bool) {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    let sig = &mut scheduler.tasks[index].sig;
+    let action = sig.actions[signal as usize];
+    sig.blocked |= action.mask;
+    if !nodefer {
+        sig.blocked |= signal_bit(signal);
+    }
+    sig.blocked &= !UNBLOCKABLE;
+    if resethand {
+        sig.actions[signal as usize] = SigAction::default();
+    }
+}
+
+pub fn signal_mask() -> u64 {
+    let scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].sig.blocked
+}
+
+/// `how`: 0 SIG_BLOCK, 1 SIG_UNBLOCK, 2 SIG_SETMASK. Önceki maskeyi döndürür.
+pub fn change_signal_mask(how: u64, set: u64) -> Result<u64, Errno> {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    let sig = &mut scheduler.tasks[index].sig;
+    let old = sig.blocked;
+    sig.blocked = match how {
+        0 => old | set,
+        1 => old & !set,
+        2 => set,
+        _ => return Err(EINVAL),
+    } & !UNBLOCKABLE;
+    Ok(old)
+}
+
+/// `rt_sigaction`: eski eylemi döndürür; yeni eylem verilirse kaydeder.
+pub fn change_signal_action(signal: i32, new: Option<SigAction>) -> Result<SigAction, Errno> {
+    if !(1..=MAX_SIGNAL).contains(&signal) || (new.is_some() && (signal == SIGKILL || signal == SIGSTOP)) {
+        return Err(EINVAL);
+    }
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    let sig = &mut scheduler.tasks[index].sig;
+    let old = sig.actions[signal as usize];
+    if let Some(action) = new {
+        sig.actions[signal as usize] = action;
+        // Yok sayılan sinyalin bekleyen örneği silinir (POSIX).
+        if action.handler == SIG_IGN || (action.handler == SIG_DFL && default_ignored(signal)) {
+            sig.pending &= !signal_bit(signal);
+        }
+    }
+    Ok(old)
+}
+
+/// `exec`: yakalanan sinyaller varsayılana döner, yok sayılanlar öyle kalır; bekleyenler ve alarm korunur.
+pub fn reset_signals_on_exec() {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    for action in scheduler.tasks[index].sig.actions.iter_mut() {
+        if action.handler != SIG_IGN {
+            *action = SigAction::default();
+        }
+    }
+}
+
+/// `setitimer(ITIMER_REAL)`: `value` vuruş sonra SIGALRM, sonra her `interval` vuruşta (0 = tek sefer; `value` 0 = iptal).
+/// Önceki (kalan vuruş, aralık) değerini döndürür.
+pub fn set_timer(value: u64, interval: u64) -> (u64, u64) {
+    let now = pit::ticks();
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    let sig = &mut scheduler.tasks[index].sig;
+    let old = (sig.alarm_at.map_or(0, |at| at.saturating_sub(now)), sig.alarm_interval);
+    sig.alarm_at = if value == 0 { None } else { Some(now + value) };
+    sig.alarm_interval = if value == 0 { 0 } else { interval };
+    old
+}
+
+/// Ring 3'te oluşan bir hata için sinyal ister. Kullanıcı bir işleyici kurmuşsa (ve sinyal maskeli değilse)
+/// `true` döner: sinyal bekleyen yapılır, hata adresi siginfo'ya konur. Aksi halde `false` (çağıran süreci sonlandırır).
+pub fn raise_fault_signal(signal: i32, address: u64) -> bool {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    let sig = &mut scheduler.tasks[index].sig;
+    if sig.actions[signal as usize].handler <= SIG_IGN || sig.blocked & signal_bit(signal) != 0 {
+        return false;
+    }
+    sig.pending |= signal_bit(signal);
+    sig.fault_addr = address;
+    true
+}
+
+/// Çağıran sürece (örn. kırık boruya yazan sürece) sinyal gönderir.
+pub fn raise_signal_self(signal: i32) {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    deliver(&mut scheduler.tasks[index], signal);
+}
+
+/// Çağıran süreci `signal` ile durdurur; SIGCONT (ya da SIGKILL) gelene kadar bekler. Ebeveyn uyandırılır
+/// (`wait4(WUNTRACED)` bekliyor olabilir).
+pub fn stop_current(signal: i32) {
+    let interrupts_were_enabled = cpu::interrupts_enabled();
+    cpu::disable_interrupts();
+    {
         let mut scheduler = SCHEDULER.lock();
         let index = scheduler.index_of(scheduler.current);
-        core::mem::take(&mut scheduler.tasks[index].pending_signal)
-    };
-    if signal != 0 {
-        exit_process(128 + signal);
+        scheduler.tasks[index].state = State::Stopped;
+        scheduler.tasks[index].sig.stop_signal = signal;
+        scheduler.tasks[index].sig.stop_reported = false;
+        if let Some(parent) = scheduler.tasks[index].parent {
+            if let Some(parent_index) = scheduler.tasks.iter().position(|task| task.id == parent) {
+                if scheduler.tasks[parent_index].state == State::Blocked {
+                    scheduler.tasks[parent_index].state = State::Ready;
+                }
+            }
+        }
+    }
+    schedule();
+    if interrupts_were_enabled {
+        cpu::enable_interrupts();
     }
 }
 
@@ -627,6 +866,10 @@ fn schedule() {
                 if wake_at <= now {
                     task.state = State::Ready;
                 }
+            }
+            if task.sig.alarm_at.is_some_and(|at| at <= now) {
+                task.sig.alarm_at = (task.sig.alarm_interval > 0).then(|| now + task.sig.alarm_interval);
+                deliver(task, SIGALRM);
             }
         }
 

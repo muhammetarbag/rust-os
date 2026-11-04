@@ -8,6 +8,7 @@ use crate::sync::SpinLock;
 use crate::waitqueue::WaitQueue;
 
 const CTRL_C: u8 = 0x03;
+const CTRL_Z: u8 = 0x1A;
 const CTRL_D: u8 = 0x04;
 const BACKSPACE: u8 = 0x08;
 const DELETE: u8 = 0x7F;
@@ -36,6 +37,7 @@ pub fn input(byte: u8) {
     let byte = if byte == b'\r' { b'\n' } else { byte };
     let mut woke = false;
     let mut interrupt = false;
+    let mut suspend = false;
     {
         let mut tty = TTY.lock();
         match byte {
@@ -71,6 +73,14 @@ pub fn input(byte: u8) {
                     woke = true;
                 }
             }
+            CTRL_Z => {
+                // Ön plan grubu durdurulur (SIGTSTP). İş yoksa (kabuk istemde) yok sayılır.
+                print!("^Z\n");
+                if FOREGROUND.load(Ordering::Relaxed) != 0 {
+                    tty.line.clear();
+                    suspend = true;
+                }
+            }
             0x20..=0x7E | b'\t' => {
                 if tty.line.len() < MAX_LINE {
                     tty.line.push(byte);
@@ -86,6 +96,12 @@ pub fn input(byte: u8) {
             scheduler::send_signal_group(foreground, scheduler::SIGINT);
         }
     }
+    if suspend {
+        let foreground = FOREGROUND.load(Ordering::Relaxed);
+        if foreground != 0 {
+            scheduler::send_signal_group(foreground, scheduler::SIGTSTP);
+        }
+    }
     if woke {
         READERS.wake_all();
     }
@@ -98,14 +114,13 @@ pub fn set_foreground(pgid: u64) {
 }
 
 /// Bir satır (ya da dosya sonu) hazır olana kadar bekler; en çok `buffer.len()` bayt döndürür.
-/// 0 dönüşü dosya sonudur.
-pub fn read(buffer: &mut [u8]) -> usize {
+/// `Ok(0)` dosya sonudur; sinyalle bölünürse `EINTR`.
+pub fn read(buffer: &mut [u8]) -> Result<usize, crate::vfs::Errno> {
     if buffer.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let mut count = 0;
-    // Sinyalle bölünürse 0 bayt döner; syscall sonunda süreç sonlandırılır.
-    READERS.wait_until(|| {
+    let satisfied = READERS.wait_until(|| {
         let mut tty = TTY.lock();
         if !tty.ready.is_empty() {
             while count < buffer.len() {
@@ -128,5 +143,5 @@ pub fn read(buffer: &mut [u8]) -> usize {
             false
         }
     });
-    count
+    if satisfied { Ok(count) } else { Err(crate::syscall::EINTR) }
 }

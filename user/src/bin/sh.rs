@@ -6,7 +6,8 @@
 //! Bellek ayırıcı olmadığından her şey sabit boyutlu dizilerle yapılır.
 
 use userland::{
-    O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, chdir, close, dup2, entry, exec, exit, fork, getcwd, open, pipe, print, println, read, setpgid, tcsetpgrp, waitpid, waitpid_nohang,
+    O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, SIGCONT, WUNTRACED, chdir, close, dup2, entry, exec, exit, fork, getcwd, kill, open, pipe, print, println, read, setpgid, tcsetpgrp, wait4_raw,
+    waitpid_nohang,
 };
 
 const MAX_LINE: usize = 512;
@@ -37,6 +38,8 @@ struct Job {
     count: usize,
     /// Son aşamanın çıkış kodu (boru hattının kodu).
     last_code: i64,
+    /// Ctrl-Z ile durduruldu (`bg` ya da `fg` ile devam ettirilir).
+    stopped: bool,
     text: [u8; JOB_TEXT],
     text_length: usize,
 }
@@ -50,6 +53,7 @@ impl Job {
         finished: [false; MAX_STAGES],
         count: 0,
         last_code: 0,
+        stopped: false,
         text: [0; JOB_TEXT],
         text_length: 0,
     };
@@ -273,19 +277,51 @@ fn launch(stages: &[Stage], background: bool) -> (u64, [u64; MAX_STAGES], usize)
     (group, pids, launched)
 }
 
-/// Ön plana alınan boru hattını bekler: Ctrl-C bu gruba gider, bitince terminal yeniden kabuğa döner.
-fn wait_foreground(group: u64, pids: &[u64], finished: &[bool]) {
+/// Ön plana alınan boru hattını bekler: Ctrl-C ve Ctrl-Z bu gruba gider, bitince terminal yeniden kabuğa döner.
+/// Ctrl-Z ile durdurulduysa `true` döner (çağıran işi iş tablosuna "durduruldu" olarak koyar).
+fn wait_foreground(group: u64, pids: &[u64], finished: &[bool]) -> bool {
     tcsetpgrp(group);
+    let mut stopped = false;
     for (index, &pid) in pids.iter().enumerate() {
         if finished[index] {
             continue;
         }
-        let code = waitpid(pid);
+        let (result, status) = wait4_raw(pid as i64, WUNTRACED);
+        if result < 0 {
+            continue;
+        }
+        if status & 0xFF == 0x7f {
+            stopped = true;
+            break;
+        }
+        let code = (status >> 8) & 0xFF;
         if code > 0 {
             println!("[cikis kodu {}]", code);
         }
     }
     tcsetpgrp(0); // istem beklerken Ctrl-C yalnızca satırı iptal eder, kabuğu öldürmez
+    stopped
+}
+
+/// İş tablosuna yeni bir iş koyar ve numarasını döndürür (tablo doluysa `None`).
+fn add_job(jobs: &mut [Job; MAX_JOBS], number: u32, group: u64, pids: [u64; MAX_STAGES], count: usize, input: &[u8], stopped: bool) -> Option<u32> {
+    let job = jobs.iter_mut().find(|job| !job.active)?;
+    let mut text = [0u8; JOB_TEXT];
+    let text_length = input.len().min(JOB_TEXT);
+    text[..text_length].copy_from_slice(&input[..text_length]);
+    *job = Job {
+        active: true,
+        number,
+        group,
+        pids,
+        finished: [false; MAX_STAGES],
+        count,
+        last_code: 0,
+        stopped,
+        text,
+        text_length,
+    };
+    Some(number)
 }
 
 /// Bitmiş arka plan işlerini toplar ve bildirir (her istemden önce çağrılır).
@@ -322,8 +358,28 @@ fn foreground_job(jobs: &mut [Job; MAX_JOBS], wanted: Option<u32>) {
     };
     println!("{}", job.text());
     let (group, pids, finished, count) = (job.group, job.pids, job.finished, job.count);
-    wait_foreground(group, &pids[..count], &finished[..count]);
-    job.active = false;
+    if job.stopped {
+        kill(-(group as i64), SIGCONT);
+        job.stopped = false;
+    }
+    if wait_foreground(group, &pids[..count], &finished[..count]) {
+        job.stopped = true;
+        println!("[{}] Durduruldu   {}", job.number, job.text());
+    } else {
+        job.active = false;
+    }
+}
+
+/// `bg [numara]`: durdurulmuş işi arka planda devam ettirir. Numara yoksa en son durdurulan iş.
+fn background_job(jobs: &mut [Job; MAX_JOBS], wanted: Option<u32>) {
+    let found = jobs.iter_mut().filter(|job| job.active && job.stopped && wanted.is_none_or(|number| number == job.number)).max_by_key(|job| job.number);
+    let Some(job) = found else {
+        println!("sh: bg: durdurulmus is yok");
+        return;
+    };
+    kill(-(job.group as i64), SIGCONT);
+    job.stopped = false;
+    println!("[{}] {} &", job.number, job.text());
 }
 
 fn parse_number(text: &str) -> i32 {
@@ -382,13 +438,19 @@ fn main(_args: &[&str]) -> i32 {
             match stage.argv[0] {
                 "jobs" => {
                     for job in jobs.iter().filter(|job| job.active) {
-                        println!("[{}] {} Calisiyor   {}", job.number, job.group, job.text());
+                        let state = if job.stopped { "Durduruldu" } else { "Calisiyor" };
+                        println!("[{}] {} {}   {}", job.number, job.group, state, job.text());
                     }
                     continue;
                 }
                 "fg" => {
                     let wanted = if stage.argc > 1 { Some(parse_number(stage.argv[1]) as u32) } else { None };
                     foreground_job(&mut jobs, wanted);
+                    continue;
+                }
+                "bg" => {
+                    let wanted = if stage.argc > 1 { Some(parse_number(stage.argv[1]) as u32) } else { None };
+                    background_job(&mut jobs, wanted);
                     continue;
                 }
                 "exit" => return stage.argv.get(1).filter(|_| stage.argc > 1).map_or(0, |code| parse_number(code)),
@@ -401,9 +463,9 @@ fn main(_args: &[&str]) -> i32 {
                     continue;
                 }
                 "help" => {
-                    println!("yerlesik: cd [dizin], exit [kod], jobs, fg [numara], help");
+                    println!("yerlesik: cd [dizin], exit [kod], jobs, fg [numara], bg [numara], help");
                     println!("programlar /bin altinda: ls cat echo mkdir rm pwd wc grep sleep kill (ve test programlari)");
-                    println!("boru: a | b   yonlendirme: < dosya, > dosya, >> dosya   arka plan: komut &");
+                    println!("boru: a | b   yonlendirme: < dosya, > dosya, >> dosya   arka plan: komut &   Ctrl-Z: durdur (bg/fg ile devam)");
                     continue;
                 }
                 _ => {}
@@ -415,26 +477,25 @@ fn main(_args: &[&str]) -> i32 {
             continue;
         }
         if !background {
-            wait_foreground(group, &pids[..launched], &[false; MAX_STAGES][..launched]);
+            if wait_foreground(group, &pids[..launched], &[false; MAX_STAGES][..launched]) {
+                // Ctrl-Z: iş iş tablosuna "durduruldu" olarak girer
+                match add_job(&mut jobs, next_job, group, pids, launched, input, true) {
+                    Some(number) => {
+                        println!("[{}] Durduruldu   {}", number, core::str::from_utf8(&input[..input.len().min(JOB_TEXT)]).unwrap_or("?"));
+                        next_job += 1;
+                    }
+                    None => {
+                        println!("sh: is tablosu dolu; durdurulan is sonlandiriliyor");
+                        kill(-(group as i64), 9);
+                        kill(-(group as i64), SIGCONT);
+                    }
+                }
+            }
             continue;
         }
-        match jobs.iter_mut().find(|job| !job.active) {
-            Some(job) => {
-                let mut text = [0u8; JOB_TEXT];
-                let text_length = input.len().min(JOB_TEXT);
-                text[..text_length].copy_from_slice(&input[..text_length]);
-                *job = Job {
-                    active: true,
-                    number: next_job,
-                    group,
-                    pids,
-                    finished: [false; MAX_STAGES],
-                    count: launched,
-                    last_code: 0,
-                    text,
-                    text_length,
-                };
-                println!("[{}] {}", next_job, pids[0]);
+        match add_job(&mut jobs, next_job, group, pids, launched, input, false) {
+            Some(number) => {
+                println!("[{}] {}", number, pids[0]);
                 next_job += 1;
             }
             None => {

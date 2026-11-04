@@ -32,6 +32,7 @@ mod ramfs;
 mod schedtest;
 mod scheduler;
 mod serial;
+mod signal;
 mod sync;
 mod syscall;
 mod sysfile;

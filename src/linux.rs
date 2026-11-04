@@ -41,6 +41,12 @@ const SYS_MUNMAP: u64 = 11;
 const SYS_BRK: u64 = 12;
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_RT_SIGRETURN: u64 = 15;
+const SYS_PAUSE: u64 = 34;
+const SYS_ALARM: u64 = 37;
+const SYS_SETITIMER: u64 = 38;
+const SYS_TKILL: u64 = 200;
+const SYS_TGKILL: u64 = 234;
 const SYS_IOCTL: u64 = 16;
 const SYS_READV: u64 = 19;
 const SYS_WRITEV: u64 = 20;
@@ -377,6 +383,9 @@ fn sys_nanosleep(request: u64) -> Result<i64, Errno> {
     let tick_nanoseconds = 1_000_000_000 / TICKS_PER_SECOND;
     let ticks = seconds.saturating_mul(TICKS_PER_SECOND) + nanoseconds.div_ceil(tick_nanoseconds);
     scheduler::sleep(ticks);
+    if scheduler::has_pending_signal() {
+        return Err(crate::syscall::EINTR);
+    }
     Ok(0)
 }
 
@@ -431,7 +440,15 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_MPROTECT => result(sys_mprotect(a, b, c)),
         SYS_BRK => sys_brk(a),
         SYS_MREMAP => ENOMEM, // musl realloc bu durumda kopyalayarak devam eder
-        SYS_MADVISE | SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK | SYS_CHMOD | SYS_FCHMOD => 0,
+        SYS_MADVISE | SYS_SIGALTSTACK | SYS_CHMOD | SYS_FCHMOD => 0,
+        SYS_RT_SIGACTION => crate::signal::sys_rt_sigaction(a, b, c, d),
+        SYS_RT_SIGPROCMASK => crate::signal::sys_rt_sigprocmask(a, b, c, d),
+        SYS_RT_SIGRETURN => crate::signal::sys_sigreturn(frame),
+        SYS_PAUSE => crate::signal::sys_pause(),
+        SYS_ALARM => crate::signal::sys_alarm(a),
+        SYS_SETITIMER => crate::signal::sys_setitimer(a, b, c),
+        SYS_TKILL => result(sys_kill(a as i64, b as i64)),
+        SYS_TGKILL => result(sys_kill(b as i64, c as i64)),
         SYS_ARCH_PRCTL => result(sys_arch_prctl(a, b)),
         SYS_KILL => result(sys_kill(a as i64, b as i64)),
         SYS_SETPGID => result(scheduler::set_pgid(a, b).map(|()| 0)),

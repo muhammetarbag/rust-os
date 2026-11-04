@@ -38,6 +38,20 @@ impl FpuState {
         Box::new(unsafe { (*&raw const DEFAULT_STATE).clone() })
     }
 
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Kullanıcıdan gelen 512 baytlık fxsave alanı. `fxrstor` geçersiz MXCSR'de #GP verir; ayrılmış bitler temizlenir.
+    pub fn from_bytes(bytes: &[u8]) -> Box<Self> {
+        let mut state = Self::new_default();
+        let count = bytes.len().min(512);
+        state.0[..count].copy_from_slice(&bytes[..count]);
+        state.0[26] = 0; // MXCSR (bayt 24..28) yüksek 16 bit ayrılmış
+        state.0[27] = 0;
+        state
+    }
+
     pub fn save(&mut self) {
         unsafe { asm!("fxsave [{}]", in(reg) self as *mut Self, options(nostack, preserves_flags)) };
     }

@@ -130,7 +130,7 @@ pub struct Console;
 
 impl Handle for Console {
     fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
-        Ok(tty::read(buffer))
+        tty::read(buffer)
     }
 
     fn write(&self, buffer: &[u8]) -> Result<usize, Errno> {

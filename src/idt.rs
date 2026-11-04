@@ -2,7 +2,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
 use crate::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS};
-use crate::{cpu, keyboard, pic, pit, port, println, process, scheduler, serial, tty};
+use crate::{cpu, keyboard, pic, pit, port, println, process, scheduler, serial, signal, tty};
 
 const VECTOR_COUNT: usize = 256;
 const STUB_COUNT: usize = 48; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
@@ -189,9 +189,12 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
     if frame.vector == VECTOR_PAGE_FAULT && frame.cs & 3 == 3 && frame.error_code & 0b11 == 0b11 && process::handle_copy_on_write_fault(cpu::read_cr2()) {
         return;
     }
-    // Kullanıcı programının yaptığı hata kernel'i değil yalnızca o süreci sonlandırır.
+    // Kullanıcı programının yaptığı hata kernel'i değil yalnızca o süreci etkiler: sinyal (SIGSEGV...) olarak iletilir;
+    // işleyici yoksa süreç sonlandırılır (`user_fault` dönmez).
     if frame.vector < IRQ_BASE as u64 && frame.cs & 3 == 3 {
-        process::kill_on_fault(frame.vector, frame.rip, frame.error_code);
+        process::user_fault(frame.vector, frame.rip, frame.error_code);
+        deliver_signals(frame);
+        return;
     }
 
     match frame.vector {
@@ -239,8 +242,43 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
         }
     }
 
-    // Kullanıcı kodu bu kesmeyle bölündüyse, ring 3'e dönmeden önce bekleyen sinyal uygulanır.
+    // Kullanıcı kodu bu kesmeyle bölündüyse, ring 3'e dönmeden önce bekleyen sinyaller uygulanır.
     if frame.cs & 3 == 3 {
-        scheduler::exit_if_signaled();
+        deliver_signals(frame);
+    }
+}
+
+impl InterruptFrame {
+    fn to_sig_regs(&self) -> signal::SigRegs {
+        let mut regs = signal::SigRegs::default();
+        regs.r = [
+            self.r8, self.r9, self.r10, self.r11, self.r12, self.r13, self.r14, self.r15, self.rdi, self.rsi, self.rbp, self.rbx,
+            self.rdx, self.rax, self.rcx,
+        ];
+        regs.rsp = self.rsp;
+        regs.rip = self.rip;
+        regs.eflags = self.rflags;
+        regs.trapno = self.vector;
+        regs.err = self.error_code;
+        regs
+    }
+
+    fn apply_sig_regs(&mut self, regs: &signal::SigRegs) {
+        self.rdi = regs.r[8];
+        self.rsi = regs.r[9];
+        self.rdx = regs.r[12];
+        self.rax = regs.r[13];
+        self.rsp = regs.rsp;
+        self.rip = regs.rip;
+        self.rflags = regs.eflags;
+    }
+}
+
+/// Ring 3'e `iretq` ile dönmeden önce bekleyen sinyalleri uygular.
+fn deliver_signals(frame: &mut InterruptFrame) {
+    if scheduler::has_pending_signal() {
+        let mut regs = frame.to_sig_regs();
+        signal::deliver_pending(&mut regs, None);
+        frame.apply_sig_regs(&regs);
     }
 }

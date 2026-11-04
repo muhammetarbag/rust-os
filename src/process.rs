@@ -22,6 +22,7 @@ const MAX_ARGS: usize = 32;
 const MAX_ARG_BYTES: usize = 8 * 1024;
 const E2BIG: i64 = -7;
 const WNOHANG: u64 = 1;
+const WUNTRACED: u64 = 2;
 
 #[derive(Debug)]
 pub enum SpawnError {
@@ -276,6 +277,7 @@ pub fn exec(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64) -> i64 {
         old.destroy();
     }
     scheduler::set_memory(UserMemory::new(image.brk_start));
+    scheduler::reset_signals_on_exec();
     syscall::write_fs_base(0);
     *frame = SyscallFrame::user_start(image.entry, image.stack_pointer);
     0
@@ -285,16 +287,16 @@ pub fn exec(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64) -> i64 {
 /// pid'ini döndürür, `status_ptr` boş değilse çıkış durumunu (`kod << 8`) oraya yazar.
 pub fn wait4(pid: i64, status_ptr: u64, options: u64) -> i64 {
     let target = if pid > 0 { Some(pid as u64) } else { None };
-    let outcome = if options & WNOHANG != 0 {
-        scheduler::try_wait(target)
-    } else {
-        scheduler::wait(target).map(Some)
-    };
+    let outcome = scheduler::wait_event(target, options & WNOHANG == 0, options & WUNTRACED != 0);
     match outcome {
         Ok(None) => 0, // WNOHANG: çocuk var ama henüz bitmedi
-        Ok(Some((child, code))) => {
+        Ok(Some((child, event))) => {
             if status_ptr != 0 {
-                let status = ((code & 0xFF) << 8) as u32;
+                // Çıkış: kod << 8. Durdurulma: (sinyal << 8) | 0x7f (Linux WIFSTOPPED biçimi).
+                let status = match event {
+                    scheduler::ChildEvent::Exited(code) => ((code & 0xFF) << 8) as u32,
+                    scheduler::ChildEvent::Stopped(signal) => ((signal as u32 & 0xFF) << 8) | 0x7f,
+                };
                 if copy_to_user(status_ptr, &status.to_le_bytes()).is_none() {
                     return syscall::EFAULT;
                 }
@@ -324,8 +326,25 @@ pub fn handle_copy_on_write_fault(address: u64) -> bool {
     }
 }
 
-/// Ring 3'te oluşan bir CPU istisnası: kernel'i durdurmadan yalnızca o süreci sonlandırır.
-pub fn kill_on_fault(vector: u64, rip: u64, error_code: u64) -> ! {
+/// Ring 3'te oluşan bir CPU istisnası: kernel'i durdurmadan yalnızca o süreci etkiler. Süreç ilgili sinyal
+/// (SIGSEGV, SIGILL, SIGFPE...) için bir işleyici kurmuşsa sinyal bekleyen yapılıp dönülür (işleyici ring 3'e
+/// dönmeden çağrılır); aksi halde süreç sonlandırılır ve bu fonksiyon dönmez.
+pub fn user_fault(vector: u64, rip: u64, error_code: u64) {
+    let (signal, address) = match vector {
+        0 | 16 | 19 => (8, rip),         // SIGFPE
+        6 => (4, rip),                   // SIGILL
+        1 | 3 => (5, rip),               // SIGTRAP
+        17 => (7, rip),                  // SIGBUS
+        14 => (scheduler::SIGSEGV, cpu::read_cr2()),
+        _ => (scheduler::SIGSEGV, 0),
+    };
+    if scheduler::raise_fault_signal(signal, address) {
+        return;
+    }
+    kill_on_fault(vector, rip, error_code)
+}
+
+fn kill_on_fault(vector: u64, rip: u64, error_code: u64) -> ! {
     let pid = scheduler::current_id();
     if vector == 14 {
         println!("[surec {}] sayfa hatasi adres={:#x} rip={:#x} hata={:#x}: sonlandirildi", pid, cpu::read_cr2(), rip, error_code);

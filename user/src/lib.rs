@@ -582,6 +582,17 @@ pub fn wait4(pid: i64, status: &mut i32) -> i64 {
     syscall(SYS_WAIT4, pid as u64, status as *mut i32 as u64, 0)
 }
 
+pub const WUNTRACED: u64 = 2;
+pub const SIGCONT: i64 = 18;
+
+/// Ham `wait4`: (pid ya da negatif hata, durum). `WUNTRACED` ile durdurulmuş çocuklar da bildirilir;
+/// durum `& 0xFF == 0x7f` ise çocuk durdurulmuştur (sinyal = `durum >> 8`), değilse çıkış kodu `(durum >> 8) & 0xFF`.
+pub fn wait4_raw(pid: i64, options: u64) -> (i64, i32) {
+    let mut status = 0i32;
+    let result = syscall4(SYS_WAIT4, pid as u64, &mut status as *mut i32 as u64, options, 0);
+    (result, status)
+}
+
 /// Verilen çocuğu bekler ve çıkış kodunu döndürür (hata durumunda negatif hata kodu).
 pub fn waitpid(pid: u64) -> i64 {
     let mut status = 0;
