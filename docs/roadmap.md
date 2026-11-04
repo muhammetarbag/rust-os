@@ -49,10 +49,10 @@ Makinede durum (2026-11-04): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64`
 - Öğrenilen: Privilege seviyeleri, interrupt stack, APIC/PIC, EOI.
 
 ### M3: Bellek yönetimi (~4-6 hafta, ilk büyük duvar)
-- [ ] Bootloader bellek haritasını okuma, fiziksel frame allocator
-- [ ] 4 seviyeli page table'ları anlama ve değiştirme (map/unmap)
-- [ ] Kernel heap, `GlobalAlloc`, `Box`/`Vec` kullanabilme
-- Bitti ölçütü: Kernel içinde `Vec` büyütülüp küçültülüyor, bellek sızıntısı olmadan binlerce kez tahsis/serbest bırakma testi geçiyor.
+- [x] Bootloader bellek haritasını okuma, fiziksel frame allocator
+- [x] 4 seviyeli page table'ları anlama ve değiştirme (map/unmap)
+- [x] Kernel heap, `GlobalAlloc`, `Box`/`Vec` kullanabilme
+- Bitti ölçütü: Kernel içinde `Vec` büyütülüp küçültülüyor, bellek sızıntısı olmadan binlerce kez tahsis/serbest bırakma testi geçiyor. Sağlandı (2026-11-04), ayrıntı: `notes/m3-bellek.md`. Not: `limine` 0.6.5 nightly gerektirdiği için 0.5.0 kullanıldı.
 - Öğrenilen: Sanal bellek, TLB, allocator tasarımı.
 
 ### M4: Görevler ve zamanlayıcı (~3-4 hafta)

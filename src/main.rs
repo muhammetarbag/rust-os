@@ -1,14 +1,21 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+mod boot;
 mod cpu;
 mod gdt;
+mod heap;
 mod idt;
+mod memtest;
 mod pic;
 mod pit;
+mod pmm;
 mod port;
 mod serial;
 mod sync;
+mod vmm;
 
 use core::arch::asm;
 
@@ -27,6 +34,19 @@ pub extern "C" fn _start() -> ! {
 
     unsafe { asm!("int3") };
     println!("breakpoint sonrasi devam ediyoruz");
+
+    boot::init();
+    println!("HHDM ofseti: {:#x}", boot::hhdm_offset());
+    pmm::init();
+    vmm::init();
+    heap::init();
+    println!(
+        "bellek: {} MiB bos / {} MiB toplam frame alani, heap {} KiB",
+        pmm::free_frames() * pmm::FRAME_SIZE as usize / (1024 * 1024),
+        pmm::total_frames() * pmm::FRAME_SIZE as usize / (1024 * 1024),
+        heap::HEAP_SIZE / 1024
+    );
+    memtest::run();
 
     cpu::enable_interrupts();
     while pit::ticks() < TIMER_HZ as u64 {

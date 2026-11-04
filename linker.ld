@@ -24,6 +24,13 @@ SECTIONS
     } :rodata
 
     . = ALIGN(4K);
+    /* Limine'in taradığı request'ler; başlangıç ve bitiş işaretçileri arasında kalmalı */
+    .limine_requests : {
+        KEEP(*(.limine_requests_start))
+        KEEP(*(.limine_requests))
+        KEEP(*(.limine_requests_end))
+    } :data
+
     .data : {
         *(.data .data.*)
     } :data
