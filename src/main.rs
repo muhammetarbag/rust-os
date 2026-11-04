@@ -44,6 +44,7 @@ mod tty;
 mod usertest;
 mod vfs;
 mod virtio_net;
+mod virtqueue;
 mod vmm;
 mod waitqueue;
 

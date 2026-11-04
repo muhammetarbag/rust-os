@@ -18,7 +18,7 @@ Son güncelleme: 2026-11-04. Deponun durumu: çalışma ağacı temiz; özellik 
   git'e girmez), sonra `./run.sh`. Kabuk seri terminalde ve ekrandaki yazı konsolunda; `exit` ile QEMU kapanır.
 - Testler (hepsi şu an geçiyor, her biri 1-3 dakika sürer, sırayla çalıştırılmalı: `disk_test` diski siler):
   `python3 -I tests/shell_test.py` (23 adım), `tcc_test.py` (13), `disk_test.py`, `signal_test.py` (8), `jobs_test.py` (20),
-  `net_test.py` (12), `tcp_test.py` (TCP), `dhcp_test.py` (DHCP + DNS), `sigh_test.py` (sinyal işleyicileri), `jobctl_test.py` (iş denetimi), `tools_test.py` (araçlar + ed; diski sıfırlar, ana makinede e2fsck). Ayrıca kernel her açılışta kendi testlerini çalıştırır (bellek, scheduler, kullanıcı alanı,
+  `net_test.py` (12), `tcp_test.py` (TCP), `dhcp_test.py` (DHCP + DNS), `sigh_test.py` (sinyal işleyicileri), `jobctl_test.py` (iş denetimi), `tools_test.py` (araçlar + ed; diski sıfırlar, ana makinede e2fsck), `cache_test.py` (ext2 blok önbelleği). Ayrıca kernel her açılışta kendi testlerini çalıştırır (bellek, scheduler, kullanıcı alanı,
   dosya sistemi, `cowtest`, `sigtest`, musl C programları); biri düşerse panic eder ve kabuk hiç açılmaz.
 
 ## 1. Şu ana kadar yapılanlar
@@ -50,7 +50,8 @@ M0-M9 sonrası eklenenler (hepsi bitti, testli, commit'li):
 | TCP: durum makinesi, soketler, `nc`, `wget`, `httpd`, `sum`, `netdrop` | `2b2df45` | `m15-tcp.md` |
 | DHCP istemcisi, DNS çözümleyici, `nslookup`, adla `wget`/`nc`/`ping` | `a25fe96` | `m16-dhcp-dns.md` |
 | Kullanıcı sinyal işleyicileri, `alarm`/`setitimer`, SIGSEGV, SIGPIPE/SIGCHLD, Ctrl-Z, `bg`/`fg` | `8afbb52` | `m17-sinyal-isleyicileri.md` |
-| RTC saati, zaman damgaları, `rename`/`ftruncate`/`utimensat`, `cp mv sort ... ed` | (bkz. git log) | `m18-dosya-araclari.md` |
+| RTC saati, zaman damgaları, `rename`/`ftruncate`/`utimensat`, `cp mv sort ... ed` | `e1c4654` | `m18-dosya-araclari.md` |
+| Ortak virtqueue modülü, ext2 blok önbelleği, `diskstat` | (bkz. git log) | `m19-depolama-cilasi.md` |
 
 Şu an OS'un yapabildikleri: kabukta boru/yönlendirme/arka plan işleri/Ctrl-C; Rust ve (musl ile derlenmiş) C programları;
 OS içinde `tcc` ile C derleyip çalıştırma; `/data` altında kalıcı ext2 disk; ekranda ve seri portta konsol; ağ geçidine
@@ -97,8 +98,8 @@ OS içinde `tcc` ile C derleyip çalıştırma; `/data` altında kalıcı ext2 d
 
 ## 4. Bilinen eksikler (özet; ayrıntılar ilgili notlarda)
 
-DHCP'de kira yenileme, DNS'te TCP/önbellek/CNAME yok; TCP'de tıkanıklık denetimi/SACK/loopback yok (m15-tcp.md); sigaltstack/sigsuspend/gerçek zamanlı sinyal kuyruğu yok (m17); ext2'de önbellek ve günlük yok (`rename`/`ftruncate`/zaman damgaları m18'de eklendi); `mprotect` ile COW sayfası salt okunur yapılırsa koruma delinir; gerçek donanım ve SMP desteği yok;
-disk ve ağ sürücülerinde sanal kuyruk kodu kopya; aygıtlar kesme yerine yoklama (polling) kullanıyor; ekran konsolunda imleç ve renk yok.
+DHCP'de kira yenileme, DNS'te TCP/önbellek/CNAME yok; TCP'de tıkanıklık denetimi/SACK/loopback yok (m15-tcp.md); sigaltstack/sigsuspend/gerçek zamanlı sinyal kuyruğu yok (m17); ext2'de günlük yok, yalnızca okuma için yazma-geçişli blok önbelleği var (m19); `mprotect` ile COW sayfası salt okunur yapılırsa koruma delinir; gerçek donanım ve SMP desteği yok;
+aygıtlar kesme yerine yoklama (polling) kullanıyor; ekran konsolunda imleç ve renk yok.
 
 ## 5. Yol (sırayla ilerlenir)
 
@@ -151,12 +152,12 @@ test için `netdrop` (syscall 406) ve `sum -y` eklendi. Aşağıdaki taslak tari
 - Araçlar: `cp`, `mv`, `head`, `tail`, `ls -l`, `touch`, `sort`, `uniq`, `tee`, `more`, küçük bir metin düzenleyici (`ed` tarzı ya da satır düzenleyici).
 - Bitti ölçütü: OS içinde bir C dosyası düzenleyici ile yazılır, `tcc` ile derlenir, çalıştırılır; araçlar kendi testlerini geçer.
 
-### E. Depolama cilası  <- SIRADAKİ
+### E. Depolama cilası  <- BİTTİ (2026-11-05; `docs/notes/m19-depolama-cilasi.md`, `tests/cache_test.py`)
 - Sanal kuyruk kodunu (disk + ağ) ortak modüle çıkarma.
 - ext2 için blok önbelleği (okuma); `rename`/`ftruncate`/zaman damgaları D'de yapıldı.
 - Bitti ölçütü: Aynı iş yükü önbellekle belirgin biçimde az disk isteği yapar (sayaçla gösterilir); disk testi ve `e2fsck` temiz.
 
-### F. Sağlamlaştırma (sırası boşluklara göre)
+### F. Sağlamlaştırma (sırası boşluklara göre)  <- SIRADAKİ
 - Kernel yığınlarına koruma sayfası, taşma tespiti; kullanıcı yığını büyümesi (isteğe bağlı sayfa).
 - Kesme tabanlı aygıt G/Ç (en az ağ için) ve ağ gecikmesini düşürme.
 - Fırsat olursa: SMP (ikinci çekirdeği uyandırma) başlangıcı.
@@ -167,4 +168,4 @@ test için `netdrop` (syscall 406) ve `sum -y` eklendi. Aşağıdaki taslak tari
 1. `cd ~/Work/Yazilim/Projeler/rust-os/.claude/worktrees/m0-boot && git status && git log --oneline | head` (temiz bekleniyor; en üstte "Devir notu" commit'i, altında `f9b118f`).
 2. Bu dosyayı ve `README.md`'yi oku; hafızadaki kayıt (`project-rust-os`) aynı durumu özetler.
 3. İstersen önce hızlı bir sağlık denetimi: `python3 -I tests/shell_test.py` (yaklaşık 2 dakika).
-4. Bölüm 5.E'den devam et (depolama cilası). A (TCP), B (DHCP/DNS), C (sinyaller) ve D (araçlar) bitti.
+4. Bölüm 5.F'den devam et (sağlamlaştırma). A (TCP), B (DHCP/DNS), C (sinyaller), D (araçlar) ve E (depolama) bitti.

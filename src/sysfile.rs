@@ -285,3 +285,32 @@ pub fn sys_utimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, _flags: u64) -> 
         Ok(0)
     })())
 }
+
+/// Bu OS'a özgü `diskstat(komut, tampon)`: disk istek sayaçları ve ext2 blok önbelleği denetimi (testler/ölçüm için).
+/// Komutlar: 0 yalnızca oku, 1 sayaçları sıfırla, 2 önbelleği kapat, 3 aç, 4 içeriğini boşalt. `tampon` boş değilse
+/// 32 bayt yazılır: disk okuma isteği, disk yazma isteği, önbellek isabeti, önbellek ıskalaması (u64, sıfırlamadan önceki değerler).
+pub fn sys_diskstat(command: u64, buffer: u64) -> i64 {
+    result((|| {
+        let (reads, writes) = crate::blockdev::request_counts();
+        let (hits, misses) = crate::ext2::cache_stats();
+        match command {
+            0 => {}
+            1 => {
+                crate::blockdev::reset_request_counts();
+                crate::ext2::reset_cache_stats();
+            }
+            2 => crate::ext2::set_cache_enabled(false),
+            3 => crate::ext2::set_cache_enabled(true),
+            4 => crate::ext2::clear_cache(),
+            _ => return Err(EINVAL),
+        }
+        if buffer != 0 {
+            let mut data = [0u8; 32];
+            for (index, value) in [reads, writes, hits, misses].iter().enumerate() {
+                data[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+            }
+            process::copy_to_user(buffer, &data).ok_or(EFAULT)?;
+        }
+        Ok(0)
+    })())
+}

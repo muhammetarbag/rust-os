@@ -13,7 +13,7 @@
 
 - Eski virtio arayüzü: G/Ç portlarıyla programlanır, MMIO eşlemesi ve PCI yetenek (capability) ayrıştırması gerektirmez; `disable-modern=on` ile QEMU yalnızca bunu gösterir. Öğrenmek ve sürücüyü küçük tutmak için yeterli.
 - Yoklama (polling): Kesme işleyicisi, bekleme kuyruğu ve DMA tamamlanma bildirimi gerektirmez. Bedeli, bir disk isteği sürerken kesmelerin kapalı olması (spinlock). 16 MiB'lik bir test diskinde milisaniyeler; yüksek verimli bir sürücüde yanlış tercih olurdu.
-- Write-through, önbellek yok: Her blok değişikliği anında diske gider. Yavaş ama yeniden başlatma ya da çökme anında tutarlılık sorunu çok az; ayrıca kod basit kaldı. Bir sonraki adım (varsa) okuma önbelleği olurdu.
+- Write-through: Her blok değişikliği anında diske gider (yeniden başlatma ya da çökmede tutarlılık sorunu çok az; kod basit). Başlangıçta önbellek yoktu; okuma önbelleği sonradan eklendi (m19), yazma hâlâ write-through.
 - Bilinmeyen özellikli imajı reddetme: Süperbloktaki `incompat` ve `ro_compat` bayraklarında yalnızca `filetype`, `sparse_super` ve `large_file` kabul edilir. Dizin dizini (`dir_index`), uzantılar (`extents`), günlük (`journal`) gibi özellikleri yazmayı bilmeden bağlamak diski bozardı.
 - Tüm yeni bloklar sıfırlanır: Dolaylı tablolar ve veri blokları ayrılırken sıfırlanır; böylece kısmi yazma her zaman oku-değiştir-yaz yapabilir ve delikler (yazılmamış aralıklar) sıfır olarak okunur.
 
@@ -29,5 +29,5 @@
 - Günlük (journal) yok, yani ext3/ext4 değil; elektrik kesilirse ya da QEMU çökerse çok blokluk işlemler (ör. yeni dosya = i-node + bit eşlem + dizin) yarıda kalabilir. Write-through bunu azaltır, ortadan kaldırmaz.
 - Üçlü dolaylı bloklar okunmuyor/yazılmıyor (`EFBIG`): 1 KiB bloklarda dosya üst sınırı yaklaşık 64 MiB.
 - Dizinler doğrusal taranır; çok girişli dizinlerde yavaş. Dizin küçülmez (boş bloklar geri verilmez).
-- Zaman damgaları yazılmıyor (hep 0), sahiplik/izin değiştirilemiyor, sembolik/sert bağ yok, `rename` yok.
+- Sahiplik/izin değiştirilemiyor, sembolik/sert bağ yok (zaman damgaları, `rename` ve `ftruncate` sonradan eklendi: m18).
 - Tek disk, tek bölüm, 4 KiB'den büyük blok yok, aygıt kesmesi yok.

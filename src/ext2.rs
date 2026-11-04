@@ -2,9 +2,12 @@
 //! doğrusal dizinler. Her değişiklik anında diske yazılır (önbellek yok), süperblok ve grup tanımlayıcılarındaki
 //! boş sayaçları güncel tutulur ki `e2fsck` tutarlı bulsun. Bilinmeyen özellikli imajlar bağlanmaz.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::blockdev::{self, BlockError, SECTOR_SIZE};
 use crate::sync::SpinLock;
@@ -28,6 +31,85 @@ const DOUBLE_INDIRECT_SLOT: usize = 13;
 const TRIPLE_INDIRECT_SLOT: usize = 14;
 const MAX_NAME: usize = 255;
 const GROUP_DESCRIPTOR_SIZE: usize = 32;
+/// Blok önbelleğinin en büyük boyutu (bayt).
+const CACHE_BYTES: usize = 1024 * 1024;
+
+// Blok önbelleği denetimi ve sayaçları (`diskstat` aracı için). Önbellek yazma-geçişli (write-through) bir
+// okuma önbelleğidir: yazmalar hem diske hem önbelleğe gider, bu yüzden disk her an tutarlıdır (e2fsck, kapanışta kayıp yok).
+static CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
+static CACHE_CLEAR: AtomicBool = AtomicBool::new(false);
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Önbelleği açar/kapatır (kapalıyken her okuma diske gider; ölçüm için taban çizgisi).
+pub fn set_cache_enabled(enabled: bool) {
+    CACHE_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Önbellek içeriğini bir sonraki erişimde boşaltır (soğuk başlangıç ölçümü için).
+pub fn clear_cache() {
+    CACHE_CLEAR.store(true, Ordering::Relaxed);
+}
+
+pub fn reset_cache_stats() {
+    CACHE_HITS.store(0, Ordering::Relaxed);
+    CACHE_MISSES.store(0, Ordering::Relaxed);
+}
+
+/// (isabet, ıskalama)
+pub fn cache_stats() -> (u64, u64) {
+    (CACHE_HITS.load(Ordering::Relaxed), CACHE_MISSES.load(Ordering::Relaxed))
+}
+
+struct CachedBlock {
+    data: Vec<u8>,
+    /// Son kullanım sırası (en küçük olan en eski; dolunca o atılır).
+    stamp: u64,
+}
+
+struct BlockCache {
+    entries: BTreeMap<u32, CachedBlock>,
+    clock: u64,
+}
+
+impl BlockCache {
+    fn new() -> Self {
+        Self { entries: BTreeMap::new(), clock: 0 }
+    }
+
+    fn get(&mut self, block: u32) -> Option<&[u8]> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.get_mut(&block).map(|entry| {
+            entry.stamp = clock;
+            entry.data.as_slice()
+        })
+    }
+
+    fn put(&mut self, block: u32, data: &[u8], capacity: usize) {
+        self.clock += 1;
+        if !self.entries.contains_key(&block) && self.entries.len() >= capacity {
+            if let Some(oldest) = self.entries.iter().min_by_key(|(_, entry)| entry.stamp).map(|(&key, _)| key) {
+                self.entries.remove(&oldest);
+            }
+        }
+        let stamp = self.clock;
+        match self.entries.get_mut(&block) {
+            Some(entry) => {
+                entry.data.clear();
+                entry.data.extend_from_slice(data);
+                entry.stamp = stamp;
+            }
+            None => {
+                self.entries.insert(block, CachedBlock { data: data.to_vec(), stamp });
+            }
+        }
+    }
+
+    fn remove(&mut self, block: u32) {
+        self.entries.remove(&block);
+    }
+}
 
 fn le16(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
@@ -129,6 +211,9 @@ struct State {
     free_blocks: u32,
     free_inodes: u32,
     groups: Vec<Group>,
+    cache: RefCell<BlockCache>,
+    /// Süperbloğun ilk sektörünün bellekteki kopyası (boş sayaçlar güncellenirken diskten yeniden okunmasın).
+    superblock_sector: RefCell<Vec<u8>>,
 }
 
 pub struct Ext2 {
@@ -176,6 +261,8 @@ impl Ext2 {
             free_blocks: le32(&superblock, 12),
             free_inodes: le32(&superblock, 16),
             groups: Vec::new(),
+            cache: RefCell::new(BlockCache::new()),
+            superblock_sector: RefCell::new(superblock[..SECTOR_SIZE].to_vec()),
         };
 
         let table_blocks = (group_count * GROUP_DESCRIPTOR_SIZE).div_ceil(block_size);
@@ -206,12 +293,40 @@ impl State {
         (self.block_size / SECTOR_SIZE) as u64
     }
 
-    fn read_block(&self, block: u32, buffer: &mut [u8]) -> Result<(), Errno> {
-        io(blockdev::read(block as u64 * self.sectors_per_block(), buffer))
+    fn cache_capacity(&self) -> usize {
+        CACHE_BYTES / self.block_size
     }
 
+    fn read_block(&self, block: u32, buffer: &mut [u8]) -> Result<(), Errno> {
+        let cacheable = CACHE_ENABLED.load(Ordering::Relaxed) && buffer.len() == self.block_size;
+        if CACHE_CLEAR.swap(false, Ordering::Relaxed) {
+            self.cache.borrow_mut().entries.clear();
+        }
+        if cacheable {
+            if let Some(data) = self.cache.borrow_mut().get(block) {
+                buffer.copy_from_slice(data);
+                CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        }
+        io(blockdev::read(block as u64 * self.sectors_per_block(), buffer))?;
+        if cacheable {
+            self.cache.borrow_mut().put(block, buffer, self.cache_capacity());
+        }
+        Ok(())
+    }
+
+    /// Yazma-geçişli: önce diske, sonra önbelleğe (kapalıyken eski kopya atılır ki açılınca bayat veri görünmesin).
     fn write_block(&self, block: u32, buffer: &[u8]) -> Result<(), Errno> {
-        io(blockdev::write(block as u64 * self.sectors_per_block(), buffer))
+        io(blockdev::write(block as u64 * self.sectors_per_block(), buffer))?;
+        let mut cache = self.cache.borrow_mut();
+        if CACHE_ENABLED.load(Ordering::Relaxed) && buffer.len() == self.block_size {
+            cache.put(block, buffer, self.cache_capacity());
+        } else {
+            cache.remove(block);
+        }
+        Ok(())
     }
 
     fn zero_block(&self, block: u32) -> Result<(), Errno> {
@@ -222,12 +337,15 @@ impl State {
 
     /// Süperbloktaki toplam boş sayaçlarını ve `group` tanımlayıcısını diske yazar.
     fn flush_counts(&self, group: usize) -> Result<(), Errno> {
-        let mut sector = vec![0u8; SECTOR_SIZE];
         let superblock_sector = (SUPERBLOCK_OFFSET / SECTOR_SIZE) as u64;
-        io(blockdev::read(superblock_sector, &mut sector))?;
-        put32(&mut sector, 12, self.free_blocks);
-        put32(&mut sector, 16, self.free_inodes);
-        io(blockdev::write(superblock_sector, &sector))?;
+        {
+            let mut sector = self.superblock_sector.borrow_mut();
+            put32(&mut sector, 12, self.free_blocks);
+            put32(&mut sector, 16, self.free_inodes);
+            io(blockdev::write(superblock_sector, &sector))?;
+        }
+        // Süperblok sektörü doğrudan yazıldı: onu içeren blok önbellekte bayat kalmasın
+        self.cache.borrow_mut().remove((SUPERBLOCK_OFFSET / self.block_size) as u32);
 
         let byte = group * GROUP_DESCRIPTOR_SIZE;
         let block = self.first_data_block + 1 + (byte / self.block_size) as u32;

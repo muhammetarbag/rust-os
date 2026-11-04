@@ -23,6 +23,8 @@ const SYS_PING: u64 = 404;
 const SYS_NETINFO: u64 = 405;
 /// Bu OS'a özgü: TCP paket kaybı düğmesi ve yeniden gönderim sayaçları (testler için).
 const SYS_NETDROP: u64 = 406;
+/// Bu OS'a özgü: disk istek sayaçları ve ext2 blok önbelleği denetimi.
+const SYS_DISKSTAT: u64 = 407;
 const SYS_SOCKET: u64 = 41;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
@@ -473,6 +475,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_PING => sysnet::sys_ping(a, b),
         SYS_NETINFO => sysnet::sys_netinfo(a),
         SYS_NETDROP => sysnet::sys_netdrop(a, b),
+        SYS_DISKSTAT => sysfile::sys_diskstat(a, b),
         SYS_TCSETPGRP => {
             tty::set_foreground(a);
             0

@@ -9,7 +9,7 @@ Amaç ürün değil, bir OS'un nasıl çalıştığını yazarak öğrenmek. Niy
 Önyükleme, kesmeler, sanal bellek ve heap, öncelikli (preemptive) scheduler, ring 3 süreçleri, `fork`/`exec`/`wait`,
 VFS (tar kök dosya sistemi + RAM `/tmp`), borular, TTY ve bir kabuk (`sh`, boru ve yönlendirme),
 Linux sistem çağrı uyumluluğu (musl ile derlenmiş statik C programları çalışır) ve OS içinde çalışan bir C derleyicisi (`tcc`).
-Kalıcı disk de var: virtio-blk + ext2, `/data` altında; `target/disk.img` yeniden başlatmalar arasında korunur.
+Kalıcı disk de var: virtio-blk + ext2, `/data` altında (yazma-geçişli blok önbelleğiyle; `diskstat` sayaçları gösterir); `target/disk.img` yeniden başlatmalar arasında korunur.
 Çıktı hem seri porta hem ekrandaki yazı konsoluna (framebuffer) gider; giriş seri terminalden ya da PS/2 klavyeden.
 `python3 -I tools/screenshot.py "ls /bin"` ekran görüntüsü alır (`target/screen.png`).
 Sinyaller tam: `signal`/`sigaction` işleyicileri (musl ile çalışır), maske, `alarm`/`setitimer`, SIGSEGV işleyicisi, SIGPIPE/SIGCHLD.
@@ -52,6 +52,7 @@ python3 -I tests/dhcp_test.py    # DHCP (farklı alt ağ) ve DNS (sahte sunucu),
 python3 -I tests/sigh_test.py    # kullanıcı sinyal işleyicileri (musl c-sigdemo)
 python3 -I tests/jobctl_test.py  # Ctrl-Z, bg/fg, SIGSTOP/SIGCONT
 python3 -I tests/tools_test.py   # dosya araçları, rename/ftruncate, ed + tcc (diski sıfırlar, e2fsck)
+python3 -I tests/cache_test.py   # ext2 blok önbelleği: aynı iş yükünde disk istekleri, tutarlılık (diski sıfırlar, e2fsck)
 ```
 
 ## Dizin yapısı

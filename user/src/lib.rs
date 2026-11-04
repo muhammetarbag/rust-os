@@ -26,6 +26,7 @@ pub const SYS_MEMINFO: u64 = 403;
 pub const SYS_PING: u64 = 404;
 pub const SYS_NETINFO: u64 = 405;
 pub const SYS_NETDROP: u64 = 406;
+pub const SYS_DISKSTAT: u64 = 407;
 pub const SYS_SOCKET: u64 = 41;
 pub const SYS_SENDTO: u64 = 44;
 pub const SYS_RECVFROM: u64 = 45;
@@ -263,6 +264,20 @@ pub fn recvfrom_udp(fd: u64, buffer: &mut [u8], from: &mut ([u8; 4], u16)) -> i6
 /// ICMP yankı isteği; geçen zamanlayıcı vuruşunu (10 ms) ya da negatif hata kodunu döndürür.
 pub fn ping(ip: [u8; 4], sequence: u16) -> i64 {
     syscall(SYS_PING, u32::from_le_bytes(ip) as u64, sequence as u64, 0)
+}
+
+/// Disk istek sayaçları ve ext2 blok önbelleği denetimi. `komut`: 0 oku, 1 sayaçları sıfırla, 2 önbelleği kapat, 3 aç,
+/// 4 boşalt. (disk okuma, disk yazma, önbellek isabeti, önbellek ıskalaması) sayaçlarını döndürür.
+pub fn diskstat(command: u64) -> Option<[u64; 4]> {
+    let mut data = [0u8; 32];
+    if syscall(SYS_DISKSTAT, command, data.as_mut_ptr() as u64, 0) < 0 {
+        return None;
+    }
+    let mut values = [0u64; 4];
+    for (index, value) in values.iter_mut().enumerate() {
+        *value = u64::from_le_bytes(data[index * 8..index * 8 + 8].try_into().ok()?);
+    }
+    Some(values)
 }
 
 /// Test düğmesi: `every` > 0 ise her `every`. TCP segmenti düşürülür (0: kapalı, `u64::MAX`: değiştirme).

@@ -39,4 +39,4 @@
 - Gelen çerçeveler en çok 10 ms'de bir toplanır ve yalnızca 32 alım tamponu var; yoğun bir patlamada paket kaybı olabilir.
 - Ping süresi 10 ms'lik zamanlayıcı vuruşuyla ölçülür (üst sınır olarak yazılır, yani 10 ms'den küçüğü ayırt edilmez).
 - Tek ağ kartı, sabit adres; alınan datagram kuyruğu soket başına 64 ile sınırlı.
-- Disk (`blockdev.rs`) ile ağ sürücüsünün sanal kuyruk kodu kopya (ortak bir `virtqueue` modülü yapılabilir).
+- Disk ve ağ sürücüsünün sanal kuyruk kodu ortak `virtqueue.rs` modülüne çıkarıldı (m19).
