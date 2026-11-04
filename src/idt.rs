@@ -2,7 +2,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
 use crate::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS};
-use crate::{cpu, keyboard, pic, pit, port, println, process, scheduler, serial, signal, tty};
+use crate::{cpu, keyboard, kstack, pic, pit, port, println, process, scheduler, serial, signal, tty};
 
 const VECTOR_COUNT: usize = 256;
 const STUB_COUNT: usize = 48; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
@@ -189,6 +189,10 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
     if frame.vector == VECTOR_PAGE_FAULT && frame.cs & 3 == 3 && frame.error_code & 0b11 == 0b11 && process::handle_copy_on_write_fault(cpu::read_cr2()) {
         return;
     }
+    // Eşli olmayan yığın sayfasına erişim (hata kodu bit 0 = 0): yığın büyür ve komut yeniden denenir.
+    if frame.vector == VECTOR_PAGE_FAULT && frame.cs & 3 == 3 && frame.error_code & 1 == 0 && process::handle_stack_growth(cpu::read_cr2(), frame.rsp) {
+        return;
+    }
     // Kullanıcı programının yaptığı hata kernel'i değil yalnızca o süreci etkiler: sinyal (SIGSEGV...) olarak iletilir;
     // işleyici yoksa süreç sonlandırılır (`user_fault` dönmez).
     if frame.vector < IRQ_BASE as u64 && frame.cs & 3 == 3 {
@@ -202,12 +206,18 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
             println!("BREAKPOINT rip={:#x}", frame.rip);
         }
         VECTOR_DOUBLE_FAULT => {
+            if kstack::is_guard_address(cpu::read_cr2()) || kstack::is_guard_address(frame.rsp) {
+                panic!("KERNEL YIGINI TASTI: yigin koruma sayfasina girildi (rsp={:#x}, adres={:#x})", frame.rsp, cpu::read_cr2());
+            }
             panic!("DOUBLE FAULT\n{:#x?}", frame);
         }
         VECTOR_GENERAL_PROTECTION => {
             panic!("GENERAL PROTECTION FAULT error_code={:#x}\n{:#x?}", frame.error_code, frame);
         }
         VECTOR_PAGE_FAULT => {
+            if kstack::is_guard_address(cpu::read_cr2()) {
+                panic!("KERNEL YIGINI TASTI: yigin koruma sayfasina erisildi (rip={:#x}, adres={:#x})", frame.rip, cpu::read_cr2());
+            }
             panic!(
                 "PAGE FAULT adres={:#x} error_code={:#x}\n{:#x?}",
                 cpu::read_cr2(),

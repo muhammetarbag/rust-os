@@ -400,6 +400,12 @@ impl AddressSpace {
     }
 }
 
+/// Sayfanın TLB girdisini (bu çekirdekte) koşulsuz geçersiz kılar. `unmap` yalnızca o adres alanı etkinse yapar;
+/// kernel yarısının eşlemesi kaldırılırken başka bir adres alanı etkin olabilir.
+pub fn flush_page(virt: u64) {
+    invalidate(virt);
+}
+
 /// Kernel adres alanında (açılış sayfa tabloları) eşleme. Heap gibi kernel yarısı haritaları için.
 pub fn map(virt: u64, phys: u64, flags: u64) -> Result<(), MapError> {
     AddressSpace::kernel().map(virt, phys, flags)

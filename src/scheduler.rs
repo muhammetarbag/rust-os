@@ -5,18 +5,17 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::files::{FdTable, Handle};
 use crate::fpu::FpuState;
+use crate::kstack::KernelStack;
 use crate::sync::SpinLock;
 use crate::syscall::{self, EINVAL, EPERM, ESRCH, SyscallFrame};
 use crate::vfs::Errno;
 use crate::vmm::AddressSpace;
 use crate::{cpu, pit};
 
-const STACK_SIZE: usize = 64 * 1024;
 const TASKS_RESERVED: usize = 32;
 const BOOT_TASK_ID: u64 = 0;
 
@@ -76,7 +75,7 @@ struct Task {
     state: State,
     rsp: u64,
     kernel_stack_top: u64,
-    _kernel_stack: Option<Box<[u8]>>,
+    _kernel_stack: Option<KernelStack>,
     aspace: Option<AddressSpace>,
     parent: Option<u64>,
     idle: bool,
@@ -234,9 +233,9 @@ impl Scheduler {
     }
 }
 
-fn alloc_stack() -> (Box<[u8]>, u64) {
-    let stack = vec![0u8; STACK_SIZE].into_boxed_slice();
-    let top = ((stack.as_ptr() as usize + STACK_SIZE) & !0xF) as u64;
+fn alloc_stack() -> (KernelStack, u64) {
+    let stack = KernelStack::new();
+    let top = stack.top();
     (stack, top)
 }
 

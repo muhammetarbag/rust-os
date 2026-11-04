@@ -18,6 +18,7 @@ mod heap;
 mod idt;
 mod initrd;
 mod keyboard;
+mod kstack;
 mod linux;
 mod memtest;
 mod net;

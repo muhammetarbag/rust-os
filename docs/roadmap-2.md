@@ -51,7 +51,8 @@ M0-M9 sonrası eklenenler (hepsi bitti, testli, commit'li):
 | DHCP istemcisi, DNS çözümleyici, `nslookup`, adla `wget`/`nc`/`ping` | `a25fe96` | `m16-dhcp-dns.md` |
 | Kullanıcı sinyal işleyicileri, `alarm`/`setitimer`, SIGSEGV, SIGPIPE/SIGCHLD, Ctrl-Z, `bg`/`fg` | `8afbb52` | `m17-sinyal-isleyicileri.md` |
 | RTC saati, zaman damgaları, `rename`/`ftruncate`/`utimensat`, `cp mv sort ... ed` | `e1c4654` | `m18-dosya-araclari.md` |
-| Ortak virtqueue modülü, ext2 blok önbelleği, `diskstat` | (bkz. git log) | `m19-depolama-cilasi.md` |
+| Ortak virtqueue modülü, ext2 blok önbelleği, `diskstat` | `3ca226a` | `m19-depolama-cilasi.md` |
+| Kullanıcı yığını büyümesi, çekirdek yığını koruma sayfaları | (bkz. git log) | `m20-saglamlastirma.md` (F1, F2) |
 
 Şu an OS'un yapabildikleri: kabukta boru/yönlendirme/arka plan işleri/Ctrl-C; Rust ve (musl ile derlenmiş) C programları;
 OS içinde `tcc` ile C derleyip çalıştırma; `/data` altında kalıcı ext2 disk; ekranda ve seri portta konsol; ağ geçidine

@@ -53,6 +53,8 @@ python3 -I tests/sigh_test.py    # kullanıcı sinyal işleyicileri (musl c-sigd
 python3 -I tests/jobctl_test.py  # Ctrl-Z, bg/fg, SIGSTOP/SIGCONT
 python3 -I tests/tools_test.py   # dosya araçları, rename/ftruncate, ed + tcc (diski sıfırlar, e2fsck)
 python3 -I tests/cache_test.py   # ext2 blok önbelleği: aynı iş yükünde disk istekleri, tutarlılık (diski sıfırlar, e2fsck)
+python3 -I tests/stack_test.py   # kullanıcı yığını 8 MiB'a kadar büyür, sınır aşımı SIGSEGV, bellek sızmaz
+python3 -I tests/kstack_test.py  # çekirdek yığını koruma sayfası: taşma açık mesajla durur
 ```
 
 ## Dizin yapısı

@@ -9,7 +9,12 @@ use crate::vmm::{self, AddressSpace};
 use crate::{boot, cpu, pit, pmm, println, scheduler, vfs};
 
 const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
-const USER_STACK_PAGES: u64 = 64;
+/// Başlangıçta eşlenen yığın sayfası (64 KiB); gerisi sayfa hatasıyla, en çok `USER_STACK_MAX_PAGES` (8 MiB) kadar büyür.
+const USER_STACK_PAGES: u64 = 16;
+const USER_STACK_MAX_PAGES: u64 = 2048;
+/// Yığın büyümesi için `rsp`'nin altında izin verilen en büyük uzaklık (Linux'un sezgisine benzer): daha aşağıdaki
+/// erişimler yığın taşması/yanlış işaretçi sayılır.
+const STACK_GROWTH_SLACK: u64 = 64 * 1024 + 256;
 const AT_NULL: u64 = 0;
 const AT_PHDR: u64 = 3;
 const AT_PHENT: u64 = 4;
@@ -45,6 +50,39 @@ fn map_user_stack(aspace: &AddressSpace) -> Result<(), SpawnError> {
         }
     }
     Ok(())
+}
+
+/// `address`'i içeren yığın sayfasını (yığın bölgesindeyse ve eşli değilse) sıfırlı olarak eşler.
+fn grow_stack(aspace: &AddressSpace, address: u64) -> bool {
+    let bottom = USER_STACK_TOP - USER_STACK_MAX_PAGES * pmm::FRAME_SIZE;
+    if address < bottom || address >= USER_STACK_TOP {
+        return false;
+    }
+    let page = address & !(pmm::FRAME_SIZE - 1);
+    if aspace.lookup(page).is_some() {
+        return false;
+    }
+    let Some(frame) = pmm::alloc_frame() else {
+        return false;
+    };
+    unsafe { core::ptr::write_bytes(boot::phys_to_virt(frame), 0, pmm::FRAME_SIZE as usize) };
+    if aspace.map(page, frame, vmm::USER | vmm::WRITABLE | vmm::NO_EXECUTE).is_err() {
+        pmm::free_frame(frame);
+        return false;
+    }
+    true
+}
+
+/// Ring 3'te eşli olmayan bir sayfaya erişim: adres yığın bölgesindeyse ve `rsp`'ye makul yakınsa yığın büyür
+/// (`true`: komut yeniden denenir); aksi halde gerçek bir hata.
+pub fn handle_stack_growth(address: u64, user_rsp: u64) -> bool {
+    if address.saturating_add(STACK_GROWTH_SLACK) < user_rsp {
+        return false;
+    }
+    let Some(aspace) = scheduler::current_aspace() else {
+        return false;
+    };
+    grow_stack(&aspace, address)
 }
 
 /// Yeni sürecin yığınını SysV başlangıç düzeniyle doldurur: en üstte 16 rastgele bayt ve argüman
@@ -146,7 +184,16 @@ fn for_each_chunk(aspace: &AddressSpace, ptr: u64, len: u64, writable: bool, mut
     }
     let mut address = ptr;
     while address < end {
-        let (mut phys, mut flags) = aspace.lookup(address)?;
+        let (mut phys, mut flags) = match aspace.lookup(address) {
+            Some(found) => found,
+            None => {
+                // Çekirdeğin kullanıcı yığınının henüz eşlenmemiş kısmına yazması (örn. büyük yerel dizilere `read`)
+                if !grow_stack(aspace, address) {
+                    return None;
+                }
+                aspace.lookup(address)?
+            }
+        };
         if flags & vmm::USER == 0 {
             return None;
         }

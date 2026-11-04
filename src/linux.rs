@@ -25,6 +25,8 @@ const SYS_NETINFO: u64 = 405;
 const SYS_NETDROP: u64 = 406;
 /// Bu OS'a özgü: disk istek sayaçları ve ext2 blok önbelleği denetimi.
 const SYS_DISKSTAT: u64 = 407;
+/// Bu OS'a özgü: çekirdek yığınında özyineleme (koruma sayfası testi).
+const SYS_KSTACK_TEST: u64 = 408;
 const SYS_SOCKET: u64 = 41;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
@@ -476,6 +478,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_NETINFO => sysnet::sys_netinfo(a),
         SYS_NETDROP => sysnet::sys_netdrop(a, b),
         SYS_DISKSTAT => sysfile::sys_diskstat(a, b),
+        SYS_KSTACK_TEST => crate::kstack::overflow_test(a) as i64,
         SYS_TCSETPGRP => {
             tty::set_foreground(a);
             0
