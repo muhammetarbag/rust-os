@@ -21,6 +21,7 @@ pub const SYS_WAIT4: u64 = 61;
 pub const SYS_KILL: u64 = 62;
 pub const SYS_SETPGID: u64 = 109;
 pub const SYS_TCSETPGRP: u64 = 402;
+pub const SYS_MEMINFO: u64 = 403;
 pub const SYS_GETCWD: u64 = 79;
 pub const SYS_CHDIR: u64 = 80;
 pub const SYS_MKDIR: u64 = 83;
@@ -238,6 +239,11 @@ pub fn waitpid(pid: u64) -> i64 {
     let mut status = 0;
     let result = wait4(pid as i64, &mut status);
     if result < 0 { result } else { ((status >> 8) & 0xFF) as i64 }
+}
+
+/// Boş fiziksel çerçeve (4 KiB) sayısı. Bu OS'a özgü; bellek kullanımını ölçen testler için.
+pub fn meminfo() -> i64 {
+    syscall(SYS_MEMINFO, 0, 0, 0)
 }
 
 /// Bloklamadan çocuğu denetler: hâlâ çalışıyorsa `None`; bittiyse (ya da artık çocuk değilse) çıkış kodu.

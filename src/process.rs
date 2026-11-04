@@ -145,8 +145,17 @@ fn for_each_chunk(aspace: &AddressSpace, ptr: u64, len: u64, writable: bool, mut
     }
     let mut address = ptr;
     while address < end {
-        let (phys, flags) = aspace.lookup(address)?;
-        if flags & vmm::USER == 0 || (writable && flags & vmm::WRITABLE == 0) {
+        let (mut phys, mut flags) = aspace.lookup(address)?;
+        if flags & vmm::USER == 0 {
+            return None;
+        }
+        // Kernel HHDM üzerinden doğrudan çerçeveye yazdığı için, paylaşılan (copy-on-write) bir sayfaya
+        // yazmadan önce kopyayı kendimiz almalıyız; yoksa fork edilmiş diğer süreçlerin belleğini bozardık.
+        if writable && flags & vmm::WRITABLE == 0 && flags & vmm::COPY_ON_WRITE != 0 {
+            aspace.break_copy_on_write(address).ok()?;
+            (phys, flags) = aspace.lookup(address)?;
+        }
+        if writable && flags & vmm::WRITABLE == 0 {
             return None;
         }
         let page_end = (address & !(pmm::FRAME_SIZE - 1)) + pmm::FRAME_SIZE;
@@ -294,6 +303,24 @@ pub fn wait4(pid: i64, status_ptr: u64, options: u64) -> i64 {
         }
         Err(scheduler::WaitError::NoSuchChild) => syscall::ECHILD,
         Err(scheduler::WaitError::Interrupted) => syscall::EINTR,
+    }
+}
+
+/// Ring 3'te bir sayfaya yazma girişimi başarısız oldu. Sayfa copy-on-write ise kopyalanır ve `true`
+/// döner (komut yeniden denenir); aksi halde `false` (gerçek bir hata, süreç sonlandırılır).
+pub fn handle_copy_on_write_fault(address: u64) -> bool {
+    if address >= USER_TOP {
+        return false;
+    }
+    let Some(aspace) = scheduler::current_aspace() else {
+        return false;
+    };
+    match aspace.break_copy_on_write(address) {
+        Ok(handled) => handled,
+        Err(_) => {
+            println!("[surec {}] bellek yetersiz: copy-on-write kopyasi alinamadi", scheduler::current_id());
+            false
+        }
     }
 }
 

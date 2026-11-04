@@ -184,6 +184,11 @@ pub fn init() {
 
 #[unsafe(no_mangle)]
 extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
+    // Kullanıcı kodunun, fork sonrası paylaşılan (copy-on-write) bir sayfaya yazması hata değildir:
+    // sayfa kopyalanır ve komut yeniden denenir. Hata kodu: bit 0 = sayfa mevcut, bit 1 = yazma.
+    if frame.vector == VECTOR_PAGE_FAULT && frame.cs & 3 == 3 && frame.error_code & 0b11 == 0b11 && process::handle_copy_on_write_fault(cpu::read_cr2()) {
+        return;
+    }
     // Kullanıcı programının yaptığı hata kernel'i değil yalnızca o süreci sonlandırır.
     if frame.vector < IRQ_BASE as u64 && frame.cs & 3 == 3 {
         process::kill_on_fault(frame.vector, frame.rip, frame.error_code);

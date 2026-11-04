@@ -14,6 +14,7 @@ Kalıcı disk de var: virtio-blk + ext2, `/data` altında; `target/disk.img` yen
 `python3 -I tools/screenshot.py "ls /bin"` ekran görüntüsü alır (`target/screen.png`).
 Ctrl-C çalışan komutu durdurur (süreç grupları ve sinyaller; kullanıcı sinyal işleyicileri henüz yok).
 Kabukta arka plan işleri var: `sleep 10 &`, `jobs`, `fg`.
+`fork` copy-on-write (sayfalar paylaşılır, ilk yazmada kopyalanır).
 Henüz yok: ağ, kullanıcı sinyal işleyicileri, çok çekirdek.
 
 ## Çalıştırma

@@ -16,6 +16,8 @@ const SYS_SETPGID: u64 = 109;
 const SYS_GETPGRP: u64 = 111;
 /// Bu OS'a özgü: terminalin ön plan süreç grubunu ayarlar (0 = yok).
 const SYS_TCSETPGRP: u64 = 402;
+/// Bu OS'a özgü: boş fiziksel çerçeve sayısını döndürür (testler için).
+const SYS_MEMINFO: u64 = 403;
 const SYS_FCNTL: u64 = 72;
 const SYS_ACCESS: u64 = 21;
 const SYS_MMAP: u64 = 9;
@@ -419,6 +421,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_KILL => result(sys_kill(a as i64, b as i64)),
         SYS_SETPGID => result(scheduler::set_pgid(a, b).map(|()| 0)),
         SYS_GETPGRP => scheduler::current_pgid() as i64,
+        SYS_MEMINFO => pmm::free_frames() as i64,
         SYS_TCSETPGRP => {
             tty::set_foreground(a);
             0

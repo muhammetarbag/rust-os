@@ -7,8 +7,11 @@ pub const FRAME_SIZE: u64 = 4096;
 const MIN_BITMAP_ADDRESS: u64 = 0x10_0000;
 
 /// Her bit bir 4 KiB'lık fiziksel çerçeveyi (frame) temsil eder: 1 = kullanımda, 0 = boş.
+/// `shares`, çerçeve başına "ilk sahibin ötesindeki ek sahip" sayısıdır (copy-on-write `fork` için):
+/// 0 = tek sahip. `free_frame` ek sahip varsa yalnızca sayacı azaltır, çerçeve son sahibi bırakınca boşalır.
 struct FrameAllocator {
     bitmap: *mut u64,
+    shares: *mut u16,
     words: usize,
     frames: usize,
     free: usize,
@@ -19,6 +22,7 @@ unsafe impl Send for FrameAllocator {}
 
 static PMM: SpinLock<FrameAllocator> = SpinLock::new(FrameAllocator {
     bitmap: core::ptr::null_mut(),
+    shares: core::ptr::null_mut(),
     words: 0,
     frames: 0,
     free: 0,
@@ -83,9 +87,26 @@ impl FrameAllocator {
         let frame = (phys / FRAME_SIZE) as usize;
         assert!(frame < self.frames, "gecersiz frame {:#x}", phys);
         assert!(self.is_used(frame), "frame iki kez serbest birakildi: {:#x}", phys);
+        let extra = unsafe { self.shares.add(frame) };
+        if unsafe { *extra } > 0 {
+            unsafe { *extra -= 1 };
+            return;
+        }
         self.set_free(frame);
         self.free += 1;
         self.hint = frame;
+    }
+
+    fn share(&mut self, phys: u64) {
+        let frame = (phys / FRAME_SIZE) as usize;
+        assert!(frame < self.frames && self.is_used(frame), "kullanimda olmayan frame paylasilamaz: {:#x}", phys);
+        let extra = unsafe { self.shares.add(frame) };
+        assert!(unsafe { *extra } < u16::MAX, "frame paylasim sayaci tasti: {:#x}", phys);
+        unsafe { *extra += 1 };
+    }
+
+    fn is_shared(&self, phys: u64) -> bool {
+        unsafe { *self.shares.add((phys / FRAME_SIZE) as usize) > 0 }
     }
 }
 
@@ -103,7 +124,8 @@ pub fn init() {
         .expect("kullanilabilir bellek yok");
     let frames = (max_end / FRAME_SIZE) as usize;
     let words = frames.div_ceil(64);
-    let bitmap_frames = (words * 8).div_ceil(FRAME_SIZE as usize);
+    // Bit eşlemin hemen ardına paylaşım sayaçları (çerçeve başına u16) konur.
+    let bitmap_frames = (words * 8 + frames * 2).div_ceil(FRAME_SIZE as usize);
 
     let bitmap_region = entries
         .iter()
@@ -113,6 +135,8 @@ pub fn init() {
 
     let mut pmm = PMM.lock();
     pmm.bitmap = boot::phys_to_virt(bitmap_phys) as *mut u64;
+    pmm.shares = unsafe { pmm.bitmap.add(words) } as *mut u16;
+    unsafe { core::ptr::write_bytes(pmm.shares, 0, frames) };
     pmm.words = words;
     pmm.frames = frames;
     pmm.free = 0;
@@ -145,6 +169,17 @@ pub fn alloc_contiguous(count: usize) -> Option<u64> {
     PMM.lock().alloc_contiguous(count)
 }
 
+/// Çerçevenin bir sahibi daha olduğunu kaydeder; her `share` için bir ek `free_frame` gerekir.
+pub fn share_frame(phys: u64) {
+    PMM.lock().share(phys);
+}
+
+/// Çerçevenin birden fazla sahibi var mı?
+pub fn is_shared(phys: u64) -> bool {
+    PMM.lock().is_shared(phys)
+}
+
+/// Bir sahibi bırakır; son sahip bıraktığında çerçeve gerçekten boşalır.
 pub fn free_frame(phys: u64) {
     PMM.lock().free_frame(phys);
 }

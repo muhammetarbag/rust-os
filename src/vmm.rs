@@ -8,6 +8,9 @@ pub const PRESENT: u64 = 1;
 pub const WRITABLE: u64 = 1 << 1;
 pub const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
+/// İşletim sistemine ayrılmış bit 9: sayfa copy-on-write. Sayfa yazılabilir olması gerekirken (fork sonrası)
+/// paylaşıldığı için salt okunur eşlenmiştir; ilk yazma sayfa hatası verir ve kopyalanır.
+pub const COPY_ON_WRITE: u64 = 1 << 9;
 pub const NO_EXECUTE: u64 = 1 << 63;
 
 const ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
@@ -177,11 +180,59 @@ impl AddressSpace {
         if entry & PRESENT == 0 {
             return Err(MapError::NotMapped);
         }
+        // Copy-on-write sayfa yazılabilir yapılmak istenirse yazma izni yine ilk yazmada (kopyalayarak) verilir.
+        let flags = if entry & COPY_ON_WRITE != 0 {
+            (flags & !WRITABLE) | COPY_ON_WRITE
+        } else {
+            flags
+        };
         unsafe { entry_ptr.write((entry & ADDRESS_MASK) | flags | PRESENT) };
         if self.is_current() {
             invalidate(virt);
         }
         Ok(())
+    }
+
+    /// `virt` sayfasının sayfa tablosu girişine işaretçi (sayfa eşlenmemişse `None`; büyük sayfalar desteklenmez).
+    fn leaf_entry(&self, virt: u64) -> Option<*mut u64> {
+        let indices = indices(virt);
+        let mut current = self.root;
+        for &index in &indices[..3] {
+            let entry = unsafe { table(current).add(index).read() };
+            if entry & PRESENT == 0 || entry & HUGE != 0 {
+                return None;
+            }
+            current = entry & ADDRESS_MASK;
+        }
+        let entry_ptr = unsafe { table(current).add(indices[3]) };
+        (unsafe { entry_ptr.read() } & PRESENT != 0).then_some(entry_ptr)
+    }
+
+    /// Copy-on-write bir sayfaya yazma girişimi: çerçeve paylaşılıyorsa kopyalanır, değilse yalnızca
+    /// yazma izni geri verilir. Sayfa COW değilse `Ok(false)`; bellek yoksa `Err`.
+    pub fn break_copy_on_write(&self, virt: u64) -> Result<bool, MapError> {
+        let page = virt & !(pmm::FRAME_SIZE - 1);
+        let Some(entry_ptr) = self.leaf_entry(page) else {
+            return Ok(false);
+        };
+        let entry = unsafe { entry_ptr.read() };
+        if entry & COPY_ON_WRITE == 0 {
+            return Ok(false);
+        }
+        let old = entry & ADDRESS_MASK;
+        let flags = entry & !ADDRESS_MASK & !COPY_ON_WRITE;
+        if pmm::is_shared(old) {
+            let new = pmm::alloc_frame().ok_or(MapError::OutOfMemory)?;
+            unsafe { core::ptr::copy_nonoverlapping(boot::phys_to_virt(old), boot::phys_to_virt(new), pmm::FRAME_SIZE as usize) };
+            unsafe { entry_ptr.write(new | flags | WRITABLE) };
+            pmm::free_frame(old); // bir sahibi daha azalır
+        } else {
+            unsafe { entry_ptr.write(old | flags | WRITABLE) };
+        }
+        if self.is_current() {
+            invalidate(page);
+        }
+        Ok(true)
     }
 
     /// Eşlemeyi kaldırır ve eşlenmiş çerçevenin fiziksel adresini döndürür.
@@ -230,7 +281,7 @@ impl AddressSpace {
                 return None;
             }
             allowed &= entry;
-            let flags = (entry & NO_EXECUTE) | allowed;
+            let flags = (entry & (NO_EXECUTE | COPY_ON_WRITE)) | allowed;
             if level == 1 && entry & HUGE != 0 {
                 return Some(((entry & HUGE_1G_MASK) | (virt & 0x3FFF_FFFF), flags));
             }
@@ -251,6 +302,14 @@ impl AddressSpace {
 
     /// Kullanıcı yarısındaki tüm eşlenmiş sayfalar için `f(sanal, fiziksel, bayraklar)` çağırır.
     fn for_each_user_page(&self, mut f: impl FnMut(u64, u64, u64)) {
+        self.for_each_user_entry(|virt, entry_ptr| {
+            let entry = unsafe { entry_ptr.read() };
+            f(virt, entry & ADDRESS_MASK, entry & !ADDRESS_MASK);
+        });
+    }
+
+    /// Kullanıcı yarısındaki tüm eşlenmiş sayfalar için `f(sanal, yaprak girişine işaretçi)` çağırır.
+    fn for_each_user_entry(&self, mut f: impl FnMut(u64, *mut u64)) {
         for i0 in 0..KERNEL_HALF_START {
             let e0 = unsafe { table(self.root).add(i0).read() };
             if e0 & PRESENT == 0 {
@@ -267,10 +326,10 @@ impl AddressSpace {
                         continue;
                     }
                     for i3 in 0..ENTRIES {
-                        let e3 = unsafe { table(e2 & ADDRESS_MASK).add(i3).read() };
-                        if e3 & PRESENT != 0 {
+                        let entry_ptr = unsafe { table(e2 & ADDRESS_MASK).add(i3) };
+                        if unsafe { entry_ptr.read() } & PRESENT != 0 {
                             let virt = ((i0 as u64) << 39) | ((i1 as u64) << 30) | ((i2 as u64) << 21) | ((i3 as u64) << 12);
-                            f(virt, e3 & ADDRESS_MASK, e3 & !ADDRESS_MASK);
+                            f(virt, entry_ptr);
                         }
                     }
                 }
@@ -278,20 +337,31 @@ impl AddressSpace {
         }
     }
 
-    /// Kullanıcı yarısının derin kopyası (her sayfa yeni bir çerçeveye kopyalanır). `fork` için.
+    /// Kullanıcı yarısının copy-on-write kopyası (`fork` için): sayfa tabloları yeni oluşturulur ama
+    /// veri çerçeveleri paylaşılır. Yazılabilir sayfalar hem ebeveynde hem çocukta salt okunur + COW
+    /// işaretlenir; ilk yazan taraf sayfa hatasıyla kendi kopyasını alır.
     pub fn duplicate(&self) -> Result<Self, MapError> {
         let copy = Self::new()?;
         let mut result = Ok(());
-        self.for_each_user_page(|virt, phys, flags| {
+        self.for_each_user_entry(|virt, entry_ptr| {
             if result.is_err() {
                 return;
             }
-            let outcome = pmm::alloc_frame().ok_or(MapError::OutOfMemory).and_then(|frame| {
-                unsafe { core::ptr::copy_nonoverlapping(boot::phys_to_virt(phys), boot::phys_to_virt(frame), pmm::FRAME_SIZE as usize) };
-                copy.map(virt, frame, flags & !PRESENT)
-            });
-            result = outcome;
+            let mut entry = unsafe { entry_ptr.read() };
+            if entry & WRITABLE != 0 {
+                entry = (entry & !WRITABLE) | COPY_ON_WRITE;
+                unsafe { entry_ptr.write(entry) };
+            }
+            let phys = entry & ADDRESS_MASK;
+            pmm::share_frame(phys);
+            if let Err(error) = copy.map(virt, phys, entry & !ADDRESS_MASK & !PRESENT) {
+                pmm::free_frame(phys); // paylaşım kaydını geri al
+                result = Err(error);
+            }
         });
+        if self.is_current() {
+            write_cr3(self.root); // ebeveynin değişen girişleri için TLB'yi boşalt
+        }
         match result {
             Ok(()) => Ok(copy),
             Err(error) => {

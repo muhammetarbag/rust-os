@@ -38,6 +38,9 @@ pub fn run() {
     assert_eq!(run_program("/bin/fstest"), 0);
     println!("[ok] dosya sistemi: open/read/write/lseek/stat/mkdir/readdir/unlink/dup2, /bin salt okunur, /tmp yazilabilir");
 
+    assert_eq!(run_program("/bin/cowtest"), 0);
+    println!("[ok] copy-on-write: fork sayfalari paylasir, ilk yazmada kopyalar, kernel yazmalarini da dogru isler");
+
     assert_eq!(run_program("/bin/sigtest"), 0);
     println!("[ok] sinyaller: kill ile donen, uyuyan ve boruda bekleyen surecler ile surec grubu sonlandirildi");
 
