@@ -131,6 +131,7 @@ pub fn spawn(path: &str, args: &[&str]) -> Result<u64, SpawnError> {
         FdTable::with_console(),
         scheduler::current_cwd(),
         UserMemory::new(image.brk_start),
+        0,
     ))
 }
 
@@ -229,6 +230,7 @@ pub fn fork(frame: &SyscallFrame) -> i64 {
         scheduler::current_fds(),
         scheduler::current_cwd(),
         scheduler::current_memory(),
+        scheduler::current_pgid(),
     ) as i64
 }
 
@@ -284,6 +286,7 @@ pub fn wait4(pid: i64, status_ptr: u64) -> i64 {
             child as i64
         }
         Err(scheduler::WaitError::NoSuchChild) => syscall::ECHILD,
+        Err(scheduler::WaitError::Interrupted) => syscall::EINTR,
     }
 }
 

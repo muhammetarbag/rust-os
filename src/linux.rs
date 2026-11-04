@@ -6,11 +6,16 @@ use alloc::vec::Vec;
 
 use crate::elf::USER_TOP;
 use crate::scheduler;
-use crate::syscall::{self, EBADF, EFAULT, EINVAL, ENOMEM, ENOSYS, SyscallFrame};
+use crate::syscall::{self, EBADF, EFAULT, EINVAL, ENOMEM, ENOSYS, ESRCH, SyscallFrame};
 use crate::vfs::{self, Errno};
 use crate::vmm::{self, AddressSpace};
-use crate::{boot, pit, pmm, process, sysfile};
+use crate::{boot, pit, pmm, process, sysfile, tty};
 
+const SYS_KILL: u64 = 62;
+const SYS_SETPGID: u64 = 109;
+const SYS_GETPGRP: u64 = 111;
+/// Bu OS'a özgü: terminalin ön plan süreç grubunu ayarlar (0 = yok).
+const SYS_TCSETPGRP: u64 = 402;
 const SYS_FCNTL: u64 = 72;
 const SYS_ACCESS: u64 = 21;
 const SYS_MMAP: u64 = 9;
@@ -212,6 +217,23 @@ fn sys_brk(address: u64) -> i64 {
     address as i64
 }
 
+/// `kill(pid, sinyal)`: pid > 0 o süreç, 0 çağıranın grubu, < -1 o grup. Sinyal 0 yalnızca varlık denetler.
+fn sys_kill(pid: i64, signal: i64) -> Result<i64, Errno> {
+    let signal = i32::try_from(signal).map_err(|_| EINVAL)?;
+    if pid > 0 {
+        scheduler::send_signal(pid as u64, signal)?;
+        return Ok(0);
+    }
+    let group = if pid == 0 { scheduler::current_pgid() } else { pid.unsigned_abs() };
+    if !(0..=64).contains(&signal) {
+        return Err(EINVAL);
+    }
+    if scheduler::send_signal_group(group, signal) == 0 {
+        return Err(ESRCH);
+    }
+    Ok(0)
+}
+
 fn sys_arch_prctl(code: u64, address: u64) -> Result<i64, Errno> {
     match code {
         ARCH_SET_FS => {
@@ -394,6 +416,13 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_MREMAP => ENOMEM, // musl realloc bu durumda kopyalayarak devam eder
         SYS_MADVISE | SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK | SYS_CHMOD | SYS_FCHMOD => 0,
         SYS_ARCH_PRCTL => result(sys_arch_prctl(a, b)),
+        SYS_KILL => result(sys_kill(a as i64, b as i64)),
+        SYS_SETPGID => result(scheduler::set_pgid(a, b).map(|()| 0)),
+        SYS_GETPGRP => scheduler::current_pgid() as i64,
+        SYS_TCSETPGRP => {
+            tty::set_foreground(a);
+            0
+        }
         SYS_SET_TID_ADDRESS | SYS_GETTID => scheduler::current_id() as i64,
         SYS_GETPPID => 1,
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,

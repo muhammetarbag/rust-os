@@ -18,6 +18,9 @@ pub const SYS_FORK: u64 = 57;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAIT4: u64 = 61;
+pub const SYS_KILL: u64 = 62;
+pub const SYS_SETPGID: u64 = 109;
+pub const SYS_TCSETPGRP: u64 = 402;
 pub const SYS_GETCWD: u64 = 79;
 pub const SYS_CHDIR: u64 = 80;
 pub const SYS_MKDIR: u64 = 83;
@@ -235,6 +238,21 @@ pub fn waitpid(pid: u64) -> i64 {
     let mut status = 0;
     let result = wait4(pid as i64, &mut status);
     if result < 0 { result } else { ((status >> 8) & 0xFF) as i64 }
+}
+
+/// Sinyal gönderir (pid > 0: o süreç, 0: kendi grubu, < -1: o grup). Sinyal 0 yalnızca var mı diye bakar.
+pub fn kill(pid: i64, signal: i64) -> i64 {
+    syscall(SYS_KILL, pid as u64, signal as u64, 0)
+}
+
+/// `pid` (0 = kendisi) sürecini `pgid` (0 = pid'in kendisi) grubuna alır.
+pub fn setpgid(pid: u64, pgid: u64) -> i64 {
+    syscall(SYS_SETPGID, pid, pgid, 0)
+}
+
+/// Terminalin ön plan süreç grubunu ayarlar (0 = yok); Ctrl-C yalnızca bu gruba SIGINT gönderir.
+pub fn tcsetpgrp(pgid: u64) -> i64 {
+    syscall(SYS_TCSETPGRP, pgid, 0, 0)
 }
 
 pub fn sleep(ticks: u64) {

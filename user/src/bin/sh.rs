@@ -5,7 +5,7 @@
 //! boru (`a | b | c`), yönlendirme (`< dosya`, `> dosya`, `>> dosya`) ve yerleşik `cd`, `exit`, `help`.
 //! Bellek ayırıcı olmadığından her şey sabit boyutlu dizilerle yapılır.
 
-use userland::{O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, chdir, close, dup2, entry, exec, exit, fork, getcwd, open, pipe, print, println, read, waitpid};
+use userland::{O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, chdir, close, dup2, entry, exec, exit, fork, getcwd, open, pipe, print, println, read, setpgid, tcsetpgrp, waitpid};
 
 const MAX_LINE: usize = 512;
 const MAX_TOKENS: usize = 64;
@@ -177,6 +177,8 @@ fn run_pipeline(stages: &[Stage]) {
     let mut pids = [0u64; MAX_STAGES];
     let mut launched = 0;
     let mut previous_read: i32 = -1;
+    // Boru hattının tüm süreçleri tek bir süreç grubunda toplanır (ilk çocuk lider olur); Ctrl-C bu gruba gider.
+    let mut group: u64 = 0;
 
     for (index, stage) in stages.iter().enumerate() {
         let last = index + 1 == stages.len();
@@ -191,8 +193,13 @@ fn run_pipeline(stages: &[Stage]) {
             break;
         }
         if pid == 0 {
+            setpgid(0, group);
             run_child(stage, previous_read, pipe_fds, last);
         }
+        if launched == 0 {
+            group = pid as u64;
+        }
+        setpgid(pid as u64, group); // yarış olmasın diye ebeveyn de ayarlar (tekrar etkisiz)
         pids[launched] = pid as u64;
         launched += 1;
 
@@ -210,12 +217,16 @@ fn run_pipeline(stages: &[Stage]) {
         close(previous_read as u64);
     }
 
+    if launched > 0 {
+        tcsetpgrp(group); // komut çalışırken Ctrl-C bu gruba gider
+    }
     for &pid in &pids[..launched] {
         let code = waitpid(pid);
         if code > 0 {
             println!("[cikis kodu {}]", code);
         }
     }
+    tcsetpgrp(0); // istem beklerken Ctrl-C yalnızca satırı iptal eder, kabuğu öldürmez
 }
 
 fn parse_number(text: &str) -> i32 {

@@ -33,7 +33,10 @@ pub const SYS_UNLINK: u64 = 87;
 pub const SYS_READDIR: u64 = 400;
 pub const SYS_SLEEP: u64 = 401;
 
+pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
+pub const ESRCH: i64 = -3;
+pub const EINTR: i64 = -4;
 pub const EIO: i64 = -5;
 pub const EFBIG: i64 = -27;
 pub const EBADF: i64 = -9;
@@ -228,4 +231,6 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
         _ => linux::handle(frame),
     };
     frame.rax = result as u64;
+    // Ring 3'e dönmeden önce bekleyen sinyal varsa süreç burada sonlandırılır.
+    scheduler::exit_if_signaled();
 }

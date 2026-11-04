@@ -1,7 +1,9 @@
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::print;
+use crate::{print, scheduler};
 use crate::sync::SpinLock;
 use crate::waitqueue::WaitQueue;
 
@@ -26,12 +28,14 @@ static TTY: SpinLock<TtyState> = SpinLock::new(TtyState {
     eof: false,
 });
 static READERS: WaitQueue = WaitQueue::new();
+static FOREGROUND: AtomicU64 = AtomicU64::new(0);
 
 /// Klavyeden ya da seri porttan gelen bir karakteri satır disiplininden geçirir (kesme bağlamında çağrılır):
 /// satır düzenleme (Backspace), echo, Enter ile satırı okuyuculara açma, Ctrl-D ile dosya sonu.
 pub fn input(byte: u8) {
     let byte = if byte == b'\r' { b'\n' } else { byte };
     let mut woke = false;
+    let mut interrupt = false;
     {
         let mut tty = TTY.lock();
         match byte {
@@ -57,9 +61,15 @@ pub fn input(byte: u8) {
                 woke = true;
             }
             CTRL_C => {
-                // Sinyal altyapısı yok: şimdilik yalnızca yazılmakta olan satırı iptal eder.
+                // Yazılmakta olan satır iptal edilir; ön plan süreç grubuna SIGINT gider (aşağıda, kilit dışında).
                 tty.line.clear();
                 print!("^C\n");
+                interrupt = true;
+                if FOREGROUND.load(Ordering::Relaxed) == 0 {
+                    // Çalışan iş yok (kabuk istemde): boş satır gönderilir, kabuk yeni istem basar.
+                    tty.ready.push_back(b'\n');
+                    woke = true;
+                }
             }
             0x20..=0x7E | b'\t' => {
                 if tty.line.len() < MAX_LINE {
@@ -70,9 +80,21 @@ pub fn input(byte: u8) {
             _ => {}
         }
     }
+    if interrupt {
+        let foreground = FOREGROUND.load(Ordering::Relaxed);
+        if foreground != 0 {
+            scheduler::send_signal_group(foreground, scheduler::SIGINT);
+        }
+    }
     if woke {
         READERS.wake_all();
     }
+}
+
+/// Terminalin ön plan süreç grubunu ayarlar (0 = yok). Ctrl-C yalnızca bu gruba SIGINT gönderir;
+/// kabuk, komut çalıştırırken grubu ayarlar, istem beklerken 0'a çeker.
+pub fn set_foreground(pgid: u64) {
+    FOREGROUND.store(pgid, Ordering::Relaxed);
 }
 
 /// Bir satır (ya da dosya sonu) hazır olana kadar bekler; en çok `buffer.len()` bayt döndürür.
@@ -82,6 +104,7 @@ pub fn read(buffer: &mut [u8]) -> usize {
         return 0;
     }
     let mut count = 0;
+    // Sinyalle bölünürse 0 bayt döner; syscall sonunda süreç sonlandırılır.
     READERS.wait_until(|| {
         let mut tty = TTY.lock();
         if !tty.ready.is_empty() {

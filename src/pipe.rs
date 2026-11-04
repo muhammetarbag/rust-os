@@ -92,7 +92,7 @@ impl Handle for PipeWriter {
         let mut written = 0;
         let mut broken = false;
         while written < buffer.len() && !broken {
-            self.0.waiters.wait_until(|| {
+            let satisfied = self.0.waiters.wait_until(|| {
                 let mut state = self.0.state.lock();
                 if state.readers == 0 {
                     broken = true;
@@ -108,6 +108,9 @@ impl Handle for PipeWriter {
                 true
             });
             self.0.waiters.wake_all();
+            if !satisfied {
+                break; // sinyalle bölündü: o ana kadar yazılanı döndür
+            }
         }
         if broken && written == 0 { Err(EPIPE) } else { Ok(written) }
     }

@@ -233,4 +233,9 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
             pic::end_of_interrupt(vector as u8);
         }
     }
+
+    // Kullanıcı kodu bu kesmeyle bölündüyse, ring 3'e dönmeden önce bekleyen sinyal uygulanır.
+    if frame.cs & 3 == 3 {
+        scheduler::exit_if_signaled();
+    }
 }

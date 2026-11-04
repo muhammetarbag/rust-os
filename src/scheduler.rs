@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use crate::files::{FdTable, Handle};
 use crate::fpu::FpuState;
 use crate::sync::SpinLock;
-use crate::syscall::{self, SyscallFrame};
+use crate::syscall::{self, EINVAL, EPERM, ESRCH, SyscallFrame};
 use crate::vfs::Errno;
 use crate::vmm::AddressSpace;
 use crate::{cpu, pit};
@@ -82,7 +82,18 @@ struct Task {
     cwd: String,
     memory: UserMemory,
     fpu: Box<FpuState>,
+    /// Süreç grubu (0 = henüz atanmadı; `add` görevin kendi kimliğini verir).
+    pgid: u64,
+    /// Teslim edilmeyi bekleyen sinyal numarası (0 = yok).
+    pending_signal: i32,
 }
+
+/// Sinyal numaraları Linux ile aynıdır. Her sinyalin varsayılan eylemi sonlandırmadır (işleyici
+/// kaydı henüz yok); `SIGCHLD` ve `SIGWINCH` yok sayılır.
+pub const SIGINT: i32 = 2;
+const SIGCHLD: i32 = 17;
+const SIGWINCH: i32 = 28;
+const MAX_SIGNAL: i32 = 64;
 
 /// Bir sürecin kullanıcı alanı bellek durumu: `brk` yığını, anonim `mmap` bölgesi ve
 /// iş parçacığı yerel depolaması için FS tabanı (`arch_prctl`).
@@ -124,6 +135,8 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 #[derive(Debug, PartialEq, Eq)]
 pub enum WaitError {
     NoSuchChild,
+    /// Beklerken bu sürece bir sinyal geldi.
+    Interrupted,
 }
 
 impl Scheduler {
@@ -141,6 +154,9 @@ impl Scheduler {
         let id = self.next_id;
         self.next_id += 1;
         task.id = id;
+        if task.pgid == 0 {
+            task.pgid = id;
+        }
         self.tasks.push(Box::new(task));
         id
     }
@@ -171,6 +187,8 @@ pub fn init() {
             cwd: String::from("/"),
             memory: UserMemory::new(0),
             fpu: FpuState::new_default(),
+            pgid: BOOT_TASK_ID,
+            pending_signal: 0,
         }));
     }
     spawn_thread(idle_loop, true);
@@ -208,12 +226,15 @@ fn spawn_thread(entry: fn(), idle: bool) -> u64 {
         cwd: String::from("/"),
         memory: UserMemory::new(0),
         fpu: FpuState::new_default(),
+        pgid: 0,
+        pending_signal: 0,
     })
 }
 
 /// Ring 3'te `frame` bağlamıyla başlayacak bir süreç görevi oluşturur. Görev ilk
 /// çalıştırıldığında `syscall_exit_path` hazırlanan çerçeveyi geri yükleyip `sysretq` yapar.
-pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame, fds: FdTable, cwd: String, memory: UserMemory) -> u64 {
+/// `pgid` 0 ise süreç kendi grubunun lideri olur.
+pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame, fds: FdTable, cwd: String, memory: UserMemory, pgid: u64) -> u64 {
     let (stack, top) = alloc_stack();
     let frame_address = top - size_of::<SyscallFrame>() as u64;
     let rsp = frame_address - 7 * 8;
@@ -236,6 +257,8 @@ pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame
         cwd,
         memory,
         fpu: FpuState::new_default(),
+        pgid,
+        pending_signal: 0,
     })
 }
 
@@ -337,6 +360,9 @@ pub fn wait(target: Option<u64>) -> Result<(u64, i32), WaitError> {
                 break Err(WaitError::NoSuchChild);
             }
             let index = scheduler.index_of(me);
+            if scheduler.tasks[index].pending_signal != 0 {
+                break Err(WaitError::Interrupted);
+            }
             scheduler.tasks[index].state = State::Blocked;
         }
         schedule();
@@ -361,6 +387,13 @@ pub fn sleep(ticks: u64) {
     {
         let mut scheduler = SCHEDULER.lock();
         let index = scheduler.index_of(scheduler.current);
+        if scheduler.tasks[index].pending_signal != 0 {
+            drop(scheduler);
+            if interrupts_were_enabled {
+                cpu::enable_interrupts();
+            }
+            return;
+        }
         scheduler.tasks[index].state = State::Sleeping(pit::ticks() + ticks);
     }
     schedule();
@@ -371,6 +404,87 @@ pub fn sleep(ticks: u64) {
 
 pub fn current_id() -> u64 {
     SCHEDULER.lock().current
+}
+
+pub fn current_pgid() -> u64 {
+    let scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].pgid
+}
+
+/// `pid` (0 = çağıran) sürecinin grubunu `pgid` (0 = pid'in kendisi) yapar. Yalnızca kendisi ya da çocuğu için.
+pub fn set_pgid(pid: u64, pgid: u64) -> Result<(), Errno> {
+    let mut scheduler = SCHEDULER.lock();
+    let me = scheduler.current;
+    let target = if pid == 0 { me } else { pid };
+    let Some(index) = scheduler.tasks.iter().position(|task| task.id == target && task.state != State::Dead) else {
+        return Err(ESRCH);
+    };
+    if target != me && scheduler.tasks[index].parent != Some(me) {
+        return Err(EPERM);
+    }
+    scheduler.tasks[index].pgid = if pgid == 0 { target } else { pgid };
+    Ok(())
+}
+
+fn deliver(task: &mut Task, signal: i32) {
+    if signal == SIGCHLD || signal == SIGWINCH {
+        return;
+    }
+    task.pending_signal = signal;
+    // Uyuyan ya da bir şey bekleyen süreç uyandırılır; bekleme döngüleri bekleyen sinyali görüp erken döner.
+    if matches!(task.state, State::Blocked | State::Sleeping(_)) {
+        task.state = State::Ready;
+    }
+}
+
+/// Bir sürece sinyal gönderir (0: yalnızca var mı diye bakar).
+pub fn send_signal(pid: u64, signal: i32) -> Result<(), Errno> {
+    if !(0..=MAX_SIGNAL).contains(&signal) {
+        return Err(EINVAL);
+    }
+    let mut scheduler = SCHEDULER.lock();
+    let Some(task) = scheduler.tasks.iter_mut().find(|task| task.id == pid && task.aspace.is_some() && !matches!(task.state, State::Dead | State::Zombie(_))) else {
+        return Err(ESRCH);
+    };
+    if signal != 0 {
+        deliver(task, signal);
+    }
+    Ok(())
+}
+
+/// Bir süreç grubundaki tüm süreçlere sinyal gönderir; kaç sürece gittiğini döndürür.
+pub fn send_signal_group(pgid: u64, signal: i32) -> usize {
+    let mut scheduler = SCHEDULER.lock();
+    let mut count = 0;
+    for task in scheduler.tasks.iter_mut() {
+        if task.pgid == pgid && task.aspace.is_some() && !matches!(task.state, State::Dead | State::Zombie(_)) {
+            if signal != 0 {
+                deliver(task, signal);
+            }
+            count += 1;
+        }
+    }
+    count
+}
+
+pub fn has_pending_signal() -> bool {
+    let scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].pending_signal != 0
+}
+
+/// Çağıran sürecin bekleyen bir sinyali varsa süreci sonlandırır (çıkış kodu 128 + sinyal).
+/// Ring 3'e dönmeden hemen önce çağrılır: syscall sonu ve kullanıcı kodunu bölen kesmelerin sonu.
+pub fn exit_if_signaled() {
+    let signal = {
+        let mut scheduler = SCHEDULER.lock();
+        let index = scheduler.index_of(scheduler.current);
+        core::mem::take(&mut scheduler.tasks[index].pending_signal)
+    };
+    if signal != 0 {
+        exit_process(128 + signal);
+    }
 }
 
 pub fn current_fd(fd: usize) -> Option<Arc<dyn Handle>> {

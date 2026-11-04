@@ -18,19 +18,24 @@ impl WaitQueue {
     }
 
     /// `ready` doğru olana kadar bekler. `ready`, kesmeler kapalıyken çağrılır.
-    pub fn wait_until(&self, mut ready: impl FnMut() -> bool) {
+    /// Beklerken sürece sinyal gelirse erken döner: koşul sağlandıysa `true`, sinyalle bölündüyse `false`.
+    pub fn wait_until(&self, mut ready: impl FnMut() -> bool) -> bool {
         let interrupts_were_enabled = cpu::interrupts_enabled();
-        loop {
+        let satisfied = loop {
             cpu::disable_interrupts();
             if ready() {
-                break;
+                break true;
+            }
+            if scheduler::has_pending_signal() {
+                break false;
             }
             self.waiters.lock().push(scheduler::current_id());
             scheduler::block_current();
-        }
+        };
         if interrupts_were_enabled {
             cpu::enable_interrupts();
         }
+        satisfied
     }
 
     pub fn wake_all(&self) {
