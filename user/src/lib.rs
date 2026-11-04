@@ -48,12 +48,53 @@ pub const SEEK_END: u64 = 2;
 const MAX_PATH: usize = 256;
 const MAX_ARGS: usize = 32;
 
+/// Linux x86_64 `struct stat` (144 bayt).
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Stat {
-    pub size: u64,
-    /// 1 = dosya, 2 = dizin
-    pub kind: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub nlink: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub padding: u32,
+    pub rdev: u64,
+    pub size: i64,
+    pub blksize: i64,
+    pub blocks: i64,
+    pub times: [i64; 6],
+    pub unused: [i64; 3],
+}
+
+impl Default for Stat {
+    fn default() -> Self {
+        Self {
+            dev: 0,
+            ino: 0,
+            nlink: 0,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            padding: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 0,
+            blocks: 0,
+            times: [0; 6],
+            unused: [0; 3],
+        }
+    }
+}
+
+impl Stat {
+    pub fn is_dir(&self) -> bool {
+        self.mode & 0o170_000 == 0o040_000
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.mode & 0o170_000 == 0o100_000
+    }
 }
 
 /// Sistem çağrısı: rax = numara; rdi, rsi, rdx, r10 = argümanlar; sonuç rax'te.

@@ -154,6 +154,36 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Var olan bir eşlemenin bayraklarını (yazılabilir, çalıştırılabilir...) değiştirir.
+    pub fn set_flags(&self, virt: u64, flags: u64) -> Result<(), MapError> {
+        if virt % pmm::FRAME_SIZE != 0 {
+            return Err(MapError::Unaligned);
+        }
+        let flags = if nx_enabled() { flags } else { flags & !NO_EXECUTE };
+        let indices = indices(virt);
+        let mut current = self.root;
+        for &index in &indices[..3] {
+            let entry = unsafe { table(current).add(index).read() };
+            if entry & PRESENT == 0 {
+                return Err(MapError::NotMapped);
+            }
+            if entry & HUGE != 0 {
+                return Err(MapError::HugePageInTheWay);
+            }
+            current = entry & ADDRESS_MASK;
+        }
+        let entry_ptr = unsafe { table(current).add(indices[3]) };
+        let entry = unsafe { entry_ptr.read() };
+        if entry & PRESENT == 0 {
+            return Err(MapError::NotMapped);
+        }
+        unsafe { entry_ptr.write((entry & ADDRESS_MASK) | flags | PRESENT) };
+        if self.is_current() {
+            invalidate(virt);
+        }
+        Ok(())
+    }
+
     /// Eşlemeyi kaldırır ve eşlenmiş çerçevenin fiziksel adresini döndürür.
     /// Ara tablolar serbest bırakılmaz.
     pub fn unmap(&self, virt: u64) -> Result<u64, MapError> {

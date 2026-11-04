@@ -36,9 +36,10 @@ fn u64_at(image: &[u8], offset: usize) -> Result<u64, ElfError> {
     Ok(u64::from_le_bytes(read(image, offset)?))
 }
 
-/// ET_EXEC bir x86_64 ELF'i `aspace` içine yükler ve giriş noktasını döndürür.
-/// Hata durumunda `aspace` kısmen dolu kalabilir; çağıran `destroy` etmelidir.
-pub fn load(aspace: &AddressSpace, image: &[u8]) -> Result<u64, ElfError> {
+/// ET_EXEC bir x86_64 ELF'i `aspace` içine yükler ve (giriş noktası, sayfa hizalı imaj sonu) döndürür.
+/// İmaj sonu, `brk` yığınının başlangıcıdır. Hata durumunda `aspace` kısmen dolu kalabilir;
+/// çağıran `destroy` etmelidir.
+pub fn load(aspace: &AddressSpace, image: &[u8]) -> Result<(u64, u64), ElfError> {
     if image.get(0..4) != Some(b"\x7fELF") || image.get(4) != Some(&2) || image.get(5) != Some(&1) {
         return Err(ElfError::Malformed);
     }
@@ -56,6 +57,7 @@ pub fn load(aspace: &AddressSpace, image: &[u8]) -> Result<u64, ElfError> {
         return Err(ElfError::BadAddress);
     }
 
+    let mut image_end = 0;
     for index in 0..phnum {
         let header = phoff + index * phentsize;
         if u32_at(image, header)? != PT_LOAD {
@@ -67,8 +69,9 @@ pub fn load(aspace: &AddressSpace, image: &[u8]) -> Result<u64, ElfError> {
         let filesz = u64_at(image, header + 32)? as usize;
         let memsz = u64_at(image, header + 40)?;
         load_segment(aspace, image, flags, offset, vaddr, filesz, memsz)?;
+        image_end = image_end.max(vaddr + memsz);
     }
-    Ok(entry)
+    Ok((entry, (image_end + pmm::FRAME_SIZE - 1) & !(pmm::FRAME_SIZE - 1)))
 }
 
 fn load_segment(aspace: &AddressSpace, image: &[u8], flags: u32, offset: usize, vaddr: u64, filesz: usize, memsz: u64) -> Result<(), ElfError> {

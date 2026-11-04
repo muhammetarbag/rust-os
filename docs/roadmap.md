@@ -81,10 +81,10 @@ Makinede durum (2026-11-04): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64`
 - Bitti ölçütü: Shell açılıyor; `ls | grep x > out.txt` benzeri bir komut çalışıyor (komutlar senin yazdığın basit programlar olabilir). Sağlandı (2026-11-04): `tests/shell_test.py` 20/20 geçti; ayrıntı: `notes/m7-terminal.md`. Etkileşim seri port üzerinden (`./run.sh` terminalinde yazılır).
 
 ### M8: libc portu ve dış programlar (~8-16 hafta, belirsiz)
-- [ ] Bir C kütüphanesi seçimi ve port: musl (küçük, temiz) ya da Rust tarafında relibc. Kararı M7 sonunda birlikte veririz.
-- [ ] Gereken syscall'lar: `mmap`/`brk`, `fstat`, `getcwd`, zaman, vb.
-- [ ] Statik derlenmiş bir C programı (önce "hello", sonra `busybox` benzeri) senin OS'unda çalışıyor
-- Bitti ölçütü: Ana makinede derlenmiş statik bir `busybox` (ya da benzeri) ikilisini disk imajına koyup shell'inden çalıştırabiliyorsun.
+- [x] Bir C kütüphanesi seçimi ve port: musl seçildi. Kernel tarafı Linux sistem çağrı uyumluluğu sağlıyor, musl'a dokunmadan statik derlenip çalışıyor (port = kernel'e uyumluluk katmanı).
+- [x] Gereken syscall'lar: `mmap`/`brk`, `fstat`, `getcwd`, zaman, vb.
+- [x] Statik derlenmiş bir C programı (önce "hello", sonra `busybox` benzeri) senin OS'unda çalışıyor — "hello" ve kapsamlı bir sistem testi (`c-sys`) çalışıyor; `busybox` denenmedi, bunun yerine M9'da `tcc` hedeflendi.
+- Bitti ölçütü: Ana makinede derlenmiş statik bir `busybox` (ya da benzeri) ikilisini disk imajına koyup shell'inden çalıştırabiliyorsun. Sağlandı (2026-11-04), `busybox` yerine host'ta musl ile derlenmiş statik C programları (`c-hello`, `c-sys`) initrd'den kabuktan çalışıyor; ayrıntı: `notes/m8-libc.md`. Dinamik bağlama yok.
 - Not: "İndirip çalıştırmak" bu aşamada ancak statik ikililer için gerçekçi. Dinamik bağlama ayrı, daha geniş bir iş.
 
 ### M9: Derleyici ve kendi programını derleme (~8-16 hafta, belirsiz)

@@ -1,5 +1,5 @@
 use crate::{cpu, syscall};
-use crate::{pit, pmm, println, process, scheduler};
+use crate::{pit, pmm, println, process, scheduler, vfs};
 
 fn run_program(path: &str) -> i32 {
     let pid = process::spawn(path, &[path]).expect("program baslatilamadi");
@@ -37,6 +37,13 @@ pub fn run() {
 
     assert_eq!(run_program("/bin/fstest"), 0);
     println!("[ok] dosya sistemi: open/read/write/lseek/stat/mkdir/readdir/unlink/dup2, /bin salt okunur, /tmp yazilabilir");
+
+    if vfs::stat("/bin/c-hello").is_ok() {
+        assert_eq!(run_program("/bin/c-hello"), 0);
+        println!("[ok] musl: statik C programi (printf, malloc, kayan nokta) calisti");
+        assert_eq!(run_program("/bin/c-sys"), 0);
+        println!("[ok] musl: C programi stdio dosya G/C, stat, opendir, chdir, 5 MiB malloc/realloc, pipe+fork+dup2+exec, waitpid kullandi");
+    }
 
     assert!(matches!(process::spawn("/bin/olmayan", &["olmayan"]), Err(process::SpawnError::Fs(syscall::ENOENT))));
 

@@ -9,6 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::files::{FdTable, Handle};
+use crate::fpu::FpuState;
 use crate::sync::SpinLock;
 use crate::syscall::{self, SyscallFrame};
 use crate::vfs::Errno;
@@ -79,6 +80,31 @@ struct Task {
     idle: bool,
     fds: FdTable,
     cwd: String,
+    memory: UserMemory,
+    fpu: Box<FpuState>,
+}
+
+/// Bir sürecin kullanıcı alanı bellek durumu: `brk` yığını, anonim `mmap` bölgesi ve
+/// iş parçacığı yerel depolaması için FS tabanı (`arch_prctl`).
+#[derive(Clone, Copy)]
+pub struct UserMemory {
+    pub brk_start: u64,
+    pub brk: u64,
+    pub mmap_next: u64,
+    pub fs_base: u64,
+}
+
+impl UserMemory {
+    pub const MMAP_BASE: u64 = 0x0000_1000_0000_0000;
+
+    pub const fn new(brk_start: u64) -> Self {
+        Self {
+            brk_start,
+            brk: brk_start,
+            mmap_next: Self::MMAP_BASE,
+            fs_base: 0,
+        }
+    }
 }
 
 struct Scheduler {
@@ -143,6 +169,8 @@ pub fn init() {
             idle: false,
             fds: FdTable::with_console(),
             cwd: String::from("/"),
+            memory: UserMemory::new(0),
+            fpu: FpuState::new_default(),
         }));
     }
     spawn_thread(idle_loop, true);
@@ -178,12 +206,14 @@ fn spawn_thread(entry: fn(), idle: bool) -> u64 {
         idle,
         fds: FdTable::new(),
         cwd: String::from("/"),
+        memory: UserMemory::new(0),
+        fpu: FpuState::new_default(),
     })
 }
 
 /// Ring 3'te `frame` bağlamıyla başlayacak bir süreç görevi oluşturur. Görev ilk
 /// çalıştırıldığında `syscall_exit_path` hazırlanan çerçeveyi geri yükleyip `sysretq` yapar.
-pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame, fds: FdTable, cwd: String) -> u64 {
+pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame, fds: FdTable, cwd: String, memory: UserMemory) -> u64 {
     let (stack, top) = alloc_stack();
     let frame_address = top - size_of::<SyscallFrame>() as u64;
     let rsp = frame_address - 7 * 8;
@@ -204,6 +234,8 @@ pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame
         idle: false,
         fds,
         cwd,
+        memory,
+        fpu: FpuState::new_default(),
     })
 }
 
@@ -370,6 +402,18 @@ pub fn fd_dup2(old: usize, new: usize) -> Result<(), Errno> {
     Ok(())
 }
 
+pub fn current_memory() -> UserMemory {
+    let scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].memory
+}
+
+pub fn set_memory(memory: UserMemory) {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].memory = memory;
+}
+
 pub fn current_cwd() -> String {
     let scheduler = SCHEDULER.lock();
     let index = scheduler.index_of(scheduler.current);
@@ -496,6 +540,15 @@ fn schedule() {
             if stack_top != 0 {
                 syscall::set_kernel_stack(stack_top);
             }
+
+            // x87/SSE durumu ve iş parçacığı yerel depolama tabanı görev başınadır.
+            let current_fpu = &raw mut *scheduler.tasks[current_index].fpu;
+            let next_fpu = &raw const *scheduler.tasks[next_index].fpu;
+            unsafe {
+                (*current_fpu).save();
+                (*next_fpu).restore();
+            }
+            syscall::write_fs_base(scheduler.tasks[next_index].memory.fs_base);
 
             let old_rsp = &raw mut scheduler.tasks[current_index].rsp;
             let new_rsp = scheduler.tasks[next_index].rsp;

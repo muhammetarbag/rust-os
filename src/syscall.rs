@@ -1,6 +1,6 @@
 use core::arch::{asm, global_asm};
 
-use crate::{cpu, gdt, process, scheduler, sysfile};
+use crate::{cpu, gdt, linux, process, scheduler, sysfile};
 
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
@@ -182,6 +182,13 @@ pub fn init() {
     write_msr(MSR_SFMASK, RFLAGS_IF | RFLAGS_TF | RFLAGS_DF);
 }
 
+const MSR_FS_BASE: u32 = 0xC000_0100;
+
+/// Kullanıcı iş parçacığı yerel depolamasının (TLS) taban adresi; libc `arch_prctl` ile ayarlar.
+pub fn write_fs_base(base: u64) {
+    write_msr(MSR_FS_BASE, base);
+}
+
 /// Bu göreve ring 3'ten dönüşlerde (kesme, istisna, syscall) kullanılacak kernel yığını.
 pub fn set_kernel_stack(top: u64) {
     gdt::set_kernel_stack(top);
@@ -216,7 +223,7 @@ extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
             scheduler::sleep(frame.rdi);
             0
         }
-        _ => ENOSYS,
+        _ => linux::handle(frame),
     };
     frame.rax = result as u64;
 }

@@ -16,6 +16,10 @@ const MAX_PATH_COMPONENT: usize = 255;
 pub enum Kind {
     File,
     Dir,
+    /// Konsol gibi karakter aygıtı (yalnızca `fstat` sonucunda görünür).
+    Char,
+    /// Boru (yalnızca `fstat` sonucunda görünür).
+    Fifo,
 }
 
 #[derive(Clone, Copy, Debug)]

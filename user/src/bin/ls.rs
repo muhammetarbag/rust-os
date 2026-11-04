@@ -32,7 +32,7 @@ fn main(args: &[&str]) -> i32 {
             }
         }
         let mut info = Stat::default();
-        let is_directory = core::str::from_utf8(&path[..used]).map(|full| stat(full, &mut info) == 0 && info.kind == 2).unwrap_or(false);
+        let is_directory = core::str::from_utf8(&path[..used]).map(|full| stat(full, &mut info) == 0 && info.is_dir()).unwrap_or(false);
         if is_directory {
             println!("{}/", name);
         } else {

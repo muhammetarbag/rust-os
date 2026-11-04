@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use crate::files::Handle;
 use crate::sync::SpinLock;
 use crate::syscall::{EBADF, EPIPE};
-use crate::vfs::Errno;
+use crate::vfs::{Errno, Kind, Stat};
 use crate::waitqueue::WaitQueue;
 
 const CAPACITY: usize = 4096;
@@ -72,11 +72,19 @@ impl Handle for PipeReader {
     fn write(&self, _buffer: &[u8]) -> Result<usize, Errno> {
         Err(EBADF)
     }
+
+    fn stat(&self) -> Result<Stat, Errno> {
+        Ok(Stat { kind: Kind::Fifo, size: 0 })
+    }
 }
 
 impl Handle for PipeWriter {
     fn read(&self, _buffer: &mut [u8]) -> Result<usize, Errno> {
         Err(EBADF)
+    }
+
+    fn stat(&self) -> Result<Stat, Errno> {
+        Ok(Stat { kind: Kind::Fifo, size: 0 })
     }
 
     /// Tamamı yazılana kadar bekler. Okuyucu kalmadıysa `EPIPE` döner (sinyal altyapısı yok).

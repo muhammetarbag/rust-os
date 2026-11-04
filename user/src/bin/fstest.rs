@@ -51,7 +51,7 @@ fn main(_args: &[&str]) -> i32 {
     ensure!(3, magic == *b"\x7fELF");
     let mut stat = Stat::default();
     ensure!(4, fstat(fd as u64, &mut stat) == 0);
-    ensure!(5, stat.size > 100 && stat.kind == 1);
+    ensure!(5, stat.size > 100 && stat.is_file());
     close(fd as u64);
 
     // 2) /tmp'de oluştur, yaz, geri oku, ofset

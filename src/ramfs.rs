@@ -106,6 +106,7 @@ impl Filesystem for RamFs {
         nodes.push(Some(match kind {
             Kind::File => Node::File(Vec::new()),
             Kind::Dir => Node::Dir(Vec::new()),
+            Kind::Char | Kind::Fifo => return Err(EINVAL),
         }));
         if let Some(Some(Node::Dir(entries))) = nodes.get_mut(dir as usize) {
             entries.push((name.to_string(), inode));

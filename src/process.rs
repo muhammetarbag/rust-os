@@ -4,11 +4,15 @@ use alloc::vec::Vec;
 use crate::elf::{self, ElfError, USER_TOP};
 use crate::files::FdTable;
 use crate::syscall::{self, SyscallFrame};
+use crate::scheduler::UserMemory;
 use crate::vmm::{self, AddressSpace};
-use crate::{boot, cpu, pmm, println, scheduler, vfs};
+use crate::{boot, cpu, pit, pmm, println, scheduler, vfs};
 
 const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
-const USER_STACK_PAGES: u64 = 16;
+const USER_STACK_PAGES: u64 = 64;
+const AT_NULL: u64 = 0;
+const AT_PAGESZ: u64 = 6;
+const AT_RANDOM: u64 = 25;
 const MAX_PATH: usize = 256;
 const MAX_ARGS: usize = 32;
 const MAX_ARG_BYTES: usize = 8 * 1024;
@@ -37,10 +41,23 @@ fn map_user_stack(aspace: &AddressSpace) -> Result<(), SpawnError> {
     Ok(())
 }
 
-/// Yeni sürecin yığınını SysV başlangıç düzeniyle doldurur: en üstte argüman dizgeleri, altında
-/// `argc`, `argv[]`, NULL, `envp` (boş), NULL, `auxv` (AT_NULL) ve `rsp` 16'ya hizalı olarak argc'yi gösterir.
+/// Yeni sürecin yığınını SysV başlangıç düzeniyle doldurur: en üstte 16 rastgele bayt ve argüman
+/// dizgeleri, altında `argc`, `argv[]`, NULL, `envp` (boş), NULL, `auxv` (AT_PAGESZ, AT_RANDOM, AT_NULL)
+/// ve `rsp` 16'ya hizalı olarak argc'yi gösterir.
 fn setup_stack(aspace: &AddressSpace, args: &[&str]) -> Result<u64, SpawnError> {
-    let mut cursor = USER_STACK_TOP;
+    // libc'nin yığın koruyucusu için tohum. Güvenlik amaçlı değil: yalnızca zamanlayıcı sayacından türer.
+    let mut seed = pit::ticks().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+    let mut random = [0u8; 16];
+    for byte in random.iter_mut() {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        *byte = seed as u8;
+    }
+    let mut cursor = USER_STACK_TOP - random.len() as u64;
+    write_user_memory(aspace, cursor, &random).ok_or(SpawnError::OutOfMemory)?;
+    let random_address = cursor;
+
     let mut addresses = Vec::new();
     for arg in args.iter().rev() {
         cursor -= arg.len() as u64 + 1;
@@ -52,28 +69,42 @@ fn setup_stack(aspace: &AddressSpace, args: &[&str]) -> Result<u64, SpawnError> 
 
     let mut words = alloc::vec![args.len() as u64];
     words.extend(addresses);
-    words.extend([0, 0, 0, 0]); // argv sonu, envp sonu, auxv AT_NULL (tür, değer)
+    words.extend([0, 0]); // argv sonu, envp sonu
+    words.extend([AT_PAGESZ, pmm::FRAME_SIZE, AT_RANDOM, random_address, AT_NULL, 0]);
     let stack_pointer = (cursor - words.len() as u64 * 8) & !0xF;
     let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     write_user_memory(aspace, stack_pointer, &bytes).ok_or(SpawnError::OutOfMemory)?;
     Ok(stack_pointer)
 }
 
-/// `path`'teki programdan yeni bir adres alanı kurar. Dönen değerler: adres alanı, giriş noktası, ilk `rsp`.
-fn build_image(path: &str, args: &[&str]) -> Result<(AddressSpace, u64, u64), SpawnError> {
+struct Image {
+    aspace: AddressSpace,
+    entry: u64,
+    stack_pointer: u64,
+    /// İmajın sonu; `brk` yığını buradan başlar.
+    brk_start: u64,
+}
+
+/// `path`'teki programdan yeni bir adres alanı kurar.
+fn build_image(path: &str, args: &[&str]) -> Result<Image, SpawnError> {
     let image = vfs::read_file(path).map_err(SpawnError::Fs)?;
     let aspace = AddressSpace::new().map_err(|_| SpawnError::OutOfMemory)?;
     let result = (|| {
-        let entry = elf::load(&aspace, &image).map_err(|error| match error {
+        let (entry, brk_start) = elf::load(&aspace, &image).map_err(|error| match error {
             ElfError::OutOfMemory => SpawnError::OutOfMemory,
             other => SpawnError::BadImage(other),
         })?;
         map_user_stack(&aspace)?;
         let stack_pointer = setup_stack(&aspace, args)?;
-        Ok((entry, stack_pointer))
+        Ok((entry, stack_pointer, brk_start))
     })();
     match result {
-        Ok((entry, stack_pointer)) => Ok((aspace, entry, stack_pointer)),
+        Ok((entry, stack_pointer, brk_start)) => Ok(Image {
+            aspace,
+            entry,
+            stack_pointer,
+            brk_start,
+        }),
         Err(error) => {
             aspace.destroy();
             Err(error)
@@ -84,9 +115,16 @@ fn build_image(path: &str, args: &[&str]) -> Result<(AddressSpace, u64, u64), Sp
 /// `path`'teki programı `args` argümanlarıyla yeni bir süreç olarak başlatır; mevcut görev onun
 /// ebeveyni olur. Konsola bağlı 0, 1, 2 tanımlayıcılarıyla ve ebeveynin çalışma dizinindedir.
 pub fn spawn(path: &str, args: &[&str]) -> Result<u64, SpawnError> {
-    let (aspace, entry, stack_pointer) = build_image(path, args)?;
-    let frame = SyscallFrame::user_start(entry, stack_pointer);
-    Ok(scheduler::spawn_user(aspace, Some(scheduler::current_id()), frame, FdTable::with_console(), scheduler::current_cwd()))
+    let image = build_image(path, args)?;
+    let frame = SyscallFrame::user_start(image.entry, image.stack_pointer);
+    Ok(scheduler::spawn_user(
+        image.aspace,
+        Some(scheduler::current_id()),
+        frame,
+        FdTable::with_console(),
+        scheduler::current_cwd(),
+        UserMemory::new(image.brk_start),
+    ))
 }
 
 /// Verilen adres alanında `[ptr, ptr + len)` aralığının her sayfasını bulup `f(çekirdek işaretçisi, parça uzunluğu)`
@@ -177,7 +215,14 @@ pub fn fork(frame: &SyscallFrame) -> i64 {
     };
     let mut child_frame = *frame;
     child_frame.rax = 0;
-    scheduler::spawn_user(child_aspace, Some(scheduler::current_id()), child_frame, scheduler::current_fds(), scheduler::current_cwd()) as i64
+    scheduler::spawn_user(
+        child_aspace,
+        Some(scheduler::current_id()),
+        child_frame,
+        scheduler::current_fds(),
+        scheduler::current_cwd(),
+        scheduler::current_memory(),
+    ) as i64
 }
 
 /// Çağıran sürecin programını `path`'teki başka bir programla değiştirir. `argv_ptr` boşsa
@@ -198,8 +243,8 @@ pub fn exec(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64) -> i64 {
     };
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    let (new_aspace, entry, stack_pointer) = match build_image(&path, &arg_refs) {
-        Ok(result) => result,
+    let image = match build_image(&path, &arg_refs) {
+        Ok(image) => image,
         Err(SpawnError::Fs(errno)) => return errno,
         Err(SpawnError::OutOfMemory) => return syscall::ENOMEM,
         Err(SpawnError::BadImage(error)) => {
@@ -208,10 +253,12 @@ pub fn exec(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64) -> i64 {
         }
     };
 
-    if let Some(old) = scheduler::replace_aspace(new_aspace) {
+    if let Some(old) = scheduler::replace_aspace(image.aspace) {
         old.destroy();
     }
-    *frame = SyscallFrame::user_start(entry, stack_pointer);
+    scheduler::set_memory(UserMemory::new(image.brk_start));
+    syscall::write_fs_base(0);
+    *frame = SyscallFrame::user_start(image.entry, image.stack_pointer);
     0
 }
 

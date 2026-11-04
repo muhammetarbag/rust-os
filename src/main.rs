@@ -7,11 +7,13 @@ mod boot;
 mod cpu;
 mod elf;
 mod files;
+mod fpu;
 mod gdt;
 mod heap;
 mod idt;
 mod initrd;
 mod keyboard;
+mod linux;
 mod memtest;
 mod pic;
 mod pipe;
@@ -42,6 +44,7 @@ pub extern "C" fn _start() -> ! {
     serial::init();
     println!("merhaba kernel");
 
+    fpu::init();
     gdt::init();
     syscall::init();
     idt::init();

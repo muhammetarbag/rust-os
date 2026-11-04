@@ -1,0 +1,437 @@
+//! Linux x86_64 sistem çağrı uyumluluk katmanı: musl gibi bir libc'nin (ve onunla derlenmiş
+//! programların) ihtiyaç duyduğu çağrıların bir alt kümesi. Ana tablodaki (`syscall.rs`) çağrılar
+//! dışındakiler buraya düşer; burada da olmayanlar `ENOSYS` döner.
+
+use alloc::vec::Vec;
+
+use crate::elf::USER_TOP;
+use crate::scheduler;
+use crate::syscall::{self, EBADF, EFAULT, EINVAL, ENOMEM, ENOSYS, SyscallFrame};
+use crate::vfs::{self, Errno};
+use crate::vmm::{self, AddressSpace};
+use crate::{boot, pit, pmm, process, sysfile};
+
+const SYS_FCNTL: u64 = 72;
+const SYS_ACCESS: u64 = 21;
+const SYS_MMAP: u64 = 9;
+const SYS_MPROTECT: u64 = 10;
+const SYS_MUNMAP: u64 = 11;
+const SYS_BRK: u64 = 12;
+const SYS_RT_SIGACTION: u64 = 13;
+const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_IOCTL: u64 = 16;
+const SYS_READV: u64 = 19;
+const SYS_WRITEV: u64 = 20;
+const SYS_MREMAP: u64 = 25;
+const SYS_MADVISE: u64 = 28;
+const SYS_DUP: u64 = 32;
+const SYS_NANOSLEEP: u64 = 35;
+const SYS_CLONE: u64 = 56;
+const SYS_VFORK: u64 = 58;
+const SYS_UNAME: u64 = 63;
+const SYS_LSTAT: u64 = 6;
+const SYS_READLINK: u64 = 89;
+const SYS_CHMOD: u64 = 90;
+const SYS_FCHMOD: u64 = 91;
+const SYS_UMASK: u64 = 95;
+const SYS_GETTIMEOFDAY: u64 = 96;
+const SYS_GETUID: u64 = 102;
+const SYS_GETGID: u64 = 104;
+const SYS_GETEUID: u64 = 107;
+const SYS_GETEGID: u64 = 108;
+const SYS_GETPPID: u64 = 110;
+const SYS_SIGALTSTACK: u64 = 131;
+const SYS_ARCH_PRCTL: u64 = 158;
+const SYS_GETTID: u64 = 186;
+const SYS_TIME: u64 = 201;
+const SYS_GETDENTS64: u64 = 217;
+const SYS_SET_TID_ADDRESS: u64 = 218;
+const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_EXIT_GROUP: u64 = 231;
+const SYS_OPENAT: u64 = 257;
+const SYS_NEWFSTATAT: u64 = 262;
+const SYS_DUP3: u64 = 292;
+const SYS_PIPE2: u64 = 293;
+const SYS_GETRANDOM: u64 = 318;
+
+const PAGE: u64 = pmm::FRAME_SIZE;
+const PROT_WRITE: u64 = 2;
+const PROT_EXEC: u64 = 4;
+const MAP_FIXED: u64 = 0x10;
+const MAP_ANONYMOUS: u64 = 0x20;
+const MAX_MAPPING: u64 = 256 * 1024 * 1024;
+const MAX_BRK_GROWTH: u64 = 128 * 1024 * 1024;
+const ARCH_SET_FS: u64 = 0x1002;
+const ARCH_GET_FS: u64 = 0x1003;
+const TCGETS: u64 = 0x5401;
+const TIOCGWINSZ: u64 = 0x5413;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const F_DUPFD: u64 = 0;
+const F_GETFD: u64 = 1;
+const F_SETFD: u64 = 2;
+const F_GETFL: u64 = 3;
+const F_SETFL: u64 = 4;
+const F_DUPFD_CLOEXEC: u64 = 1030;
+const SIGCHLD_ONLY_MASK: u64 = 0xFF;
+const ENODEV: i64 = -19;
+const ENOTTY: i64 = -25;
+const TICKS_PER_SECOND: u64 = 100;
+
+fn round_up(value: u64) -> u64 {
+    (value + PAGE - 1) & !(PAGE - 1)
+}
+
+fn page_flags(prot: u64) -> u64 {
+    let mut flags = vmm::USER;
+    if prot & PROT_WRITE != 0 {
+        flags |= vmm::WRITABLE;
+    }
+    if prot & PROT_EXEC == 0 {
+        flags |= vmm::NO_EXECUTE;
+    }
+    flags
+}
+
+fn result(value: Result<i64, Errno>) -> i64 {
+    value.unwrap_or_else(|error| error)
+}
+
+fn read_u64(ptr: u64) -> Result<u64, Errno> {
+    let bytes = process::copy_from_user(ptr, 8).ok_or(EFAULT)?;
+    Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| EFAULT)?))
+}
+
+/// `[start, start + length)` sayfalarını sıfırlı yeni çerçevelerle eşler. Hata olursa eşlenenleri geri alır.
+fn map_range(aspace: &AddressSpace, start: u64, length: u64, flags: u64) -> Result<(), Errno> {
+    let mut mapped = 0;
+    while mapped < length {
+        let frame = match pmm::alloc_frame() {
+            Some(frame) => frame,
+            None => {
+                unmap_range(aspace, start, mapped);
+                return Err(ENOMEM);
+            }
+        };
+        unsafe { core::ptr::write_bytes(boot::phys_to_virt(frame), 0, PAGE as usize) };
+        if aspace.map(start + mapped, frame, flags).is_err() {
+            pmm::free_frame(frame);
+            unmap_range(aspace, start, mapped);
+            return Err(ENOMEM);
+        }
+        mapped += PAGE;
+    }
+    Ok(())
+}
+
+/// Aralıktaki eşlenmiş sayfaları kaldırır ve çerçevelerini serbest bırakır (eşlenmemişler atlanır).
+fn unmap_range(aspace: &AddressSpace, start: u64, length: u64) {
+    let mut offset = 0;
+    while offset < length {
+        if let Ok(frame) = aspace.unmap(start + offset) {
+            pmm::free_frame(frame);
+        }
+        offset += PAGE;
+    }
+}
+
+fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, _fd: u64, _offset: u64) -> Result<i64, Errno> {
+    if length == 0 {
+        return Err(EINVAL);
+    }
+    if flags & MAP_ANONYMOUS == 0 {
+        return Err(ENODEV); // dosya destekli mmap yok
+    }
+    let length = round_up(length);
+    if length > MAX_MAPPING {
+        return Err(ENOMEM);
+    }
+    let aspace = scheduler::current_aspace().ok_or(EINVAL)?;
+    let mut memory = scheduler::current_memory();
+
+    let start = if flags & MAP_FIXED != 0 {
+        if address % PAGE != 0 {
+            return Err(EINVAL);
+        }
+        if address.checked_add(length).is_none_or(|end| end > USER_TOP) {
+            return Err(ENOMEM);
+        }
+        unmap_range(&aspace, address, length);
+        address
+    } else {
+        let start = memory.mmap_next;
+        memory.mmap_next = start + length;
+        start
+    };
+    map_range(&aspace, start, length, page_flags(prot))?;
+    scheduler::set_memory(memory);
+    Ok(start as i64)
+}
+
+fn sys_munmap(address: u64, length: u64) -> Result<i64, Errno> {
+    if address % PAGE != 0 || length == 0 {
+        return Err(EINVAL);
+    }
+    let aspace = scheduler::current_aspace().ok_or(EINVAL)?;
+    unmap_range(&aspace, address, round_up(length));
+    Ok(0)
+}
+
+fn sys_mprotect(address: u64, length: u64, prot: u64) -> Result<i64, Errno> {
+    if address % PAGE != 0 {
+        return Err(EINVAL);
+    }
+    let aspace = scheduler::current_aspace().ok_or(EINVAL)?;
+    let mut offset = 0;
+    while offset < round_up(length) {
+        aspace.set_flags(address + offset, page_flags(prot)).map_err(|_| ENOMEM)?;
+        offset += PAGE;
+    }
+    Ok(0)
+}
+
+/// `brk(0)` mevcut sonu verir. Büyütme/küçültme başarısız olursa eski değer döner (Linux gibi).
+fn sys_brk(address: u64) -> i64 {
+    let mut memory = scheduler::current_memory();
+    if address == 0 || address < memory.brk_start || address > memory.brk_start + MAX_BRK_GROWTH {
+        return memory.brk as i64;
+    }
+    let Some(aspace) = scheduler::current_aspace() else {
+        return memory.brk as i64;
+    };
+    let old_top = round_up(memory.brk);
+    let new_top = round_up(address);
+    if new_top > old_top {
+        if map_range(&aspace, old_top, new_top - old_top, vmm::USER | vmm::WRITABLE | vmm::NO_EXECUTE).is_err() {
+            return memory.brk as i64;
+        }
+    } else if new_top < old_top {
+        unmap_range(&aspace, new_top, old_top - new_top);
+    }
+    memory.brk = address;
+    scheduler::set_memory(memory);
+    address as i64
+}
+
+fn sys_arch_prctl(code: u64, address: u64) -> Result<i64, Errno> {
+    match code {
+        ARCH_SET_FS => {
+            if address >= USER_TOP {
+                return Err(EINVAL);
+            }
+            let mut memory = scheduler::current_memory();
+            memory.fs_base = address;
+            scheduler::set_memory(memory);
+            syscall::write_fs_base(address);
+            Ok(0)
+        }
+        ARCH_GET_FS => {
+            let base = scheduler::current_memory().fs_base;
+            process::copy_to_user(address, &base.to_le_bytes()).ok_or(EFAULT)?;
+            Ok(0)
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+/// `iovec` dizisini okur: (taban, uzunluk) çiftleri.
+fn read_iovecs(iov: u64, count: u64) -> Result<Vec<(u64, u64)>, Errno> {
+    if count > 64 {
+        return Err(EINVAL);
+    }
+    let mut vectors = Vec::new();
+    for index in 0..count {
+        let base = read_u64(iov + index * 16)?;
+        let length = read_u64(iov + index * 16 + 8)?;
+        vectors.push((base, length));
+    }
+    Ok(vectors)
+}
+
+fn sys_writev(fd: u64, iov: u64, count: u64) -> Result<i64, Errno> {
+    let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+    let mut total = 0;
+    for (base, length) in read_iovecs(iov, count)? {
+        let data = process::copy_from_user(base, length).ok_or(EFAULT)?;
+        let written = handle.write(&data)?;
+        total += written as i64;
+        if written < data.len() {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+fn sys_readv(fd: u64, iov: u64, count: u64) -> Result<i64, Errno> {
+    let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+    let mut total = 0;
+    for (base, length) in read_iovecs(iov, count)? {
+        let mut data = alloc::vec![0u8; length.min(64 * 1024) as usize];
+        let count = handle.read(&mut data)?;
+        process::copy_to_user(base, &data[..count]).ok_or(EFAULT)?;
+        total += count as i64;
+        if (count as u64) < length {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+fn sys_ioctl(fd: u64, request: u64, argument: u64) -> Result<i64, Errno> {
+    let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+    if !handle.is_tty() {
+        return Err(ENOTTY);
+    }
+    match request {
+        TCGETS => {
+            process::copy_to_user(argument, &[0u8; 60]).ok_or(EFAULT)?;
+            Ok(0)
+        }
+        TIOCGWINSZ => {
+            let mut size = [0u8; 8];
+            size[..2].copy_from_slice(&24u16.to_le_bytes());
+            size[2..4].copy_from_slice(&80u16.to_le_bytes());
+            process::copy_to_user(argument, &size).ok_or(EFAULT)?;
+            Ok(0)
+        }
+        _ => Err(ENOTTY),
+    }
+}
+
+fn sys_uname(buffer: u64) -> Result<i64, Errno> {
+    let mut data = [0u8; 65 * 6];
+    for (index, text) in ["RustOS", "rustos", "0.1", "m8", "x86_64", ""].iter().enumerate() {
+        data[index * 65..index * 65 + text.len()].copy_from_slice(text.as_bytes());
+    }
+    process::copy_to_user(buffer, &data).ok_or(EFAULT)?;
+    Ok(0)
+}
+
+fn uptime() -> (u64, u64) {
+    let ticks = pit::ticks();
+    (ticks / TICKS_PER_SECOND, (ticks % TICKS_PER_SECOND) * (1_000_000_000 / TICKS_PER_SECOND))
+}
+
+fn sys_clock_gettime(_clock: u64, timespec: u64) -> Result<i64, Errno> {
+    let (seconds, nanoseconds) = uptime();
+    let mut data = [0u8; 16];
+    data[..8].copy_from_slice(&seconds.to_le_bytes());
+    data[8..].copy_from_slice(&nanoseconds.to_le_bytes());
+    process::copy_to_user(timespec, &data).ok_or(EFAULT)?;
+    Ok(0)
+}
+
+fn sys_gettimeofday(timeval: u64) -> Result<i64, Errno> {
+    if timeval == 0 {
+        return Ok(0);
+    }
+    let (seconds, nanoseconds) = uptime();
+    let mut data = [0u8; 16];
+    data[..8].copy_from_slice(&seconds.to_le_bytes());
+    data[8..].copy_from_slice(&(nanoseconds / 1000).to_le_bytes());
+    process::copy_to_user(timeval, &data).ok_or(EFAULT)?;
+    Ok(0)
+}
+
+fn sys_nanosleep(request: u64) -> Result<i64, Errno> {
+    let seconds = read_u64(request)?;
+    let nanoseconds = read_u64(request + 8)?;
+    let tick_nanoseconds = 1_000_000_000 / TICKS_PER_SECOND;
+    let ticks = seconds.saturating_mul(TICKS_PER_SECOND) + nanoseconds.div_ceil(tick_nanoseconds);
+    scheduler::sleep(ticks);
+    Ok(0)
+}
+
+fn sys_fcntl(fd: u64, command: u64) -> Result<i64, Errno> {
+    let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+    match command {
+        F_GETFD | F_SETFD | F_SETFL => Ok(0),
+        F_GETFL => Ok(2), // O_RDWR
+        F_DUPFD | F_DUPFD_CLOEXEC => scheduler::fd_insert(handle).map(|new| new as i64),
+        _ => Err(EINVAL),
+    }
+}
+
+fn sys_dup(fd: u64) -> Result<i64, Errno> {
+    let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+    scheduler::fd_insert(handle).map(|new| new as i64)
+}
+
+fn sys_access(path_ptr: u64) -> Result<i64, Errno> {
+    let path = process::copy_cstr_from_user(path_ptr).ok_or(EFAULT)?;
+    vfs::resolve(&scheduler::absolute_path(&path))?;
+    Ok(0)
+}
+
+fn sys_getrandom(buffer: u64, length: u64) -> Result<i64, Errno> {
+    let length = length.min(256) as usize;
+    let mut state = pit::ticks().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut data = alloc::vec![0u8; length];
+    for byte in data.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *byte = state as u8;
+    }
+    process::copy_to_user(buffer, &data).ok_or(EFAULT)?;
+    Ok(length as i64)
+}
+
+fn sys_getdents64(fd: u64, buffer: u64, length: u64) -> Result<i64, Errno> {
+    let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+    let data = handle.getdents(length as usize)?;
+    process::copy_to_user(buffer, &data).ok_or(EFAULT)?;
+    Ok(data.len() as i64)
+}
+
+/// Ana tabloda olmayan Linux çağrıları. `None`: bilinmiyor (çağıran `ENOSYS` döndürür).
+pub fn handle(frame: &mut SyscallFrame) -> i64 {
+    let (a, b, c, d, e, f) = (frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9);
+    match frame.rax {
+        SYS_MMAP => result(sys_mmap(a, b, c, d, e, f)),
+        SYS_MUNMAP => result(sys_munmap(a, b)),
+        SYS_MPROTECT => result(sys_mprotect(a, b, c)),
+        SYS_BRK => sys_brk(a),
+        SYS_MREMAP => ENOMEM, // musl realloc bu durumda kopyalayarak devam eder
+        SYS_MADVISE | SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK | SYS_CHMOD | SYS_FCHMOD => 0,
+        SYS_ARCH_PRCTL => result(sys_arch_prctl(a, b)),
+        SYS_SET_TID_ADDRESS | SYS_GETTID => scheduler::current_id() as i64,
+        SYS_GETPPID => 1,
+        SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
+        SYS_UMASK => 0o22,
+        SYS_EXIT_GROUP => scheduler::exit_process(a as i32),
+        SYS_IOCTL => result(sys_ioctl(a, b, c)),
+        SYS_READV => result(sys_readv(a, b, c)),
+        SYS_WRITEV => result(sys_writev(a, b, c)),
+        SYS_UNAME => result(sys_uname(a)),
+        SYS_CLOCK_GETTIME => result(sys_clock_gettime(a, b)),
+        SYS_GETTIMEOFDAY => result(sys_gettimeofday(a)),
+        SYS_TIME => {
+            let (seconds, _) = uptime();
+            if a != 0 && process::copy_to_user(a, &seconds.to_le_bytes()).is_none() {
+                return EFAULT;
+            }
+            seconds as i64
+        }
+        SYS_NANOSLEEP => result(sys_nanosleep(a)),
+        SYS_FCNTL => result(sys_fcntl(a, b)),
+        SYS_DUP => result(sys_dup(a)),
+        SYS_DUP3 => sysfile::sys_dup2(a, b),
+        SYS_ACCESS => result(sys_access(a)),
+        SYS_READLINK => EINVAL,
+        SYS_GETRANDOM => result(sys_getrandom(a, b)),
+        SYS_GETDENTS64 => result(sys_getdents64(a, b, c)),
+        SYS_OPENAT => sysfile::sys_open(b, c),
+        SYS_PIPE2 => sysfile::sys_pipe(a),
+        SYS_LSTAT => sysfile::sys_stat(a, b),
+        SYS_NEWFSTATAT => {
+            if d & AT_EMPTY_PATH != 0 && process::copy_cstr_from_user(b).is_some_and(|path| path.is_empty()) {
+                return sysfile::sys_fstat(a, c);
+            }
+            sysfile::sys_stat(b, c)
+        }
+        // musl `fork()` = clone(SIGCHLD); yalnızca çıkış sinyali içeren (bellek paylaşmayan) klonlar desteklenir.
+        SYS_CLONE if a & !SIGCHLD_ONLY_MASK == 0 => process::fork(frame),
+        SYS_VFORK => process::fork(frame),
+        _ => ENOSYS,
+    }
+}

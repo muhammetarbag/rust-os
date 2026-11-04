@@ -14,21 +14,26 @@ const O_APPEND: u64 = 0o2000;
 
 const MAX_IO: u64 = 64 * 1024;
 
-/// Kullanıcıya dönen `stat` sonucu. `kind`: 1 = dosya, 2 = dizin.
-#[repr(C)]
-struct UserStat {
-    size: u64,
-    kind: u64,
-}
+const S_IFREG: u32 = 0o100_000;
+const S_IFDIR: u32 = 0o040_000;
+const S_IFCHR: u32 = 0o020_000;
+const S_IFIFO: u32 = 0o010_000;
 
-fn encode_stat(stat: vfs::Stat) -> [u8; 16] {
-    let user = UserStat {
-        size: stat.size,
-        kind: if stat.kind == Kind::Dir { 2 } else { 1 },
+/// Linux x86_64 `struct stat` (144 bayt). Yalnızca mod, bağ sayısı, boyut ve blok bilgisi anlamlıdır;
+/// sahiplik ve zaman damgaları sıfır.
+fn encode_stat(stat: vfs::Stat) -> [u8; 144] {
+    let mode = match stat.kind {
+        Kind::File => S_IFREG | 0o755,
+        Kind::Dir => S_IFDIR | 0o755,
+        Kind::Char => S_IFCHR | 0o620,
+        Kind::Fifo => S_IFIFO | 0o600,
     };
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&user.size.to_le_bytes());
-    bytes[8..].copy_from_slice(&user.kind.to_le_bytes());
+    let mut bytes = [0u8; 144];
+    bytes[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
+    bytes[24..28].copy_from_slice(&mode.to_le_bytes()); // st_mode
+    bytes[48..56].copy_from_slice(&stat.size.to_le_bytes()); // st_size
+    bytes[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
+    bytes[64..72].copy_from_slice(&stat.size.div_ceil(512).to_le_bytes()); // st_blocks
     bytes
 }
 

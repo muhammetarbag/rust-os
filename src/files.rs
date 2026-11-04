@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use crate::sync::SpinLock;
 use crate::syscall::{EBADF, EINVAL, EMFILE, ENOTDIR, ESPIPE};
-use crate::vfs::{Errno, Resolved, Stat};
+use crate::vfs::{Errno, Kind, Resolved, Stat};
 use crate::{print, tty};
 
 const MAX_FDS: usize = 64;
@@ -26,6 +26,14 @@ pub trait Handle: Send + Sync {
     }
     fn readdir(&self, _index: usize) -> Result<Option<String>, Errno> {
         Err(ENOTDIR)
+    }
+    /// Linux `getdents64` biçiminde (en çok `max` baytlık) dizin girişleri; boş dönüş = bitti.
+    fn getdents(&self, _max: usize) -> Result<Vec<u8>, Errno> {
+        Err(ENOTDIR)
+    }
+    /// Terminal mi? (`isatty`, `ioctl` için)
+    fn is_tty(&self) -> bool {
+        false
     }
 }
 
@@ -98,10 +106,20 @@ impl Handle for Console {
         print!("{}", String::from_utf8_lossy(buffer));
         Ok(buffer.len())
     }
+
+    fn stat(&self) -> Result<Stat, Errno> {
+        Ok(Stat { kind: Kind::Char, size: 0 })
+    }
+
+    fn is_tty(&self) -> bool {
+        true
+    }
 }
 
 struct FileState {
     offset: u64,
+    /// `getdents` için bir sonraki dizin girişinin sırası.
+    dir_index: usize,
 }
 
 pub struct FileHandle {
@@ -119,7 +137,7 @@ impl FileHandle {
             readable,
             writable,
             append,
-            state: SpinLock::new(FileState { offset: 0 }),
+            state: SpinLock::new(FileState { offset: 0, dir_index: 0 }),
         }
     }
 }
@@ -167,5 +185,25 @@ impl Handle for FileHandle {
 
     fn readdir(&self, index: usize) -> Result<Option<String>, Errno> {
         self.resolved.fs.readdir(self.resolved.inode, index)
+    }
+
+    fn getdents(&self, max: usize) -> Result<Vec<u8>, Errno> {
+        let mut state = self.state.lock();
+        let mut data = Vec::new();
+        while let Some(name) = self.resolved.fs.readdir(self.resolved.inode, state.dir_index)? {
+            // struct linux_dirent64: ino(8) off(8) reclen(2) type(1) name(NUL'lu), 8 bayta hizalı.
+            let record_length = (19 + name.len() + 1).next_multiple_of(8);
+            if data.len() + record_length > max {
+                break;
+            }
+            state.dir_index += 1;
+            data.extend_from_slice(&(state.dir_index as u64 + 1).to_le_bytes());
+            data.extend_from_slice(&(state.dir_index as u64).to_le_bytes());
+            data.extend_from_slice(&(record_length as u16).to_le_bytes());
+            data.push(0); // d_type: DT_UNKNOWN
+            data.extend_from_slice(name.as_bytes());
+            data.resize(data.len() + record_length - 19 - name.len(), 0);
+        }
+        Ok(data)
     }
 }

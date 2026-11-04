@@ -79,7 +79,11 @@ impl FreeList {
                 let block = (*prev).next;
                 let start = block as usize;
                 let end = start + (*block).size;
-                let alloc_start = align_up(start, align);
+                let mut alloc_start = align_up(start, align);
+                // Öndeki artık ya hiç olmalı ya da bir `FreeBlock` başlığı sığacak kadar büyük olmalı.
+                if alloc_start != start && alloc_start - start < MIN_BLOCK_SIZE {
+                    alloc_start = align_up(start + MIN_BLOCK_SIZE, align);
+                }
                 if let Some(alloc_end) = alloc_start.checked_add(size) {
                     let front = alloc_start - start;
                     let back = end.wrapping_sub(alloc_end);
