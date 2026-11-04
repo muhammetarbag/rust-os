@@ -24,19 +24,20 @@ Takıldığında kodu ben yazabilirim, ama ancak sen istersen. Aksi halde ipucu 
 | İlk çıktı | Seri port (QEMU `-serial stdio`) | Ekran sürücüsü yazmadan log alırsın; debug için en rahat kanal. |
 | Çekirdek türü | Monolitik | Unix benzeri hedef ve öğrenme için en az dolambaçlı yol. |
 
-Makinede durum (2026-11-04 bakıldı): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64` 11.1.2, `gdb`, `xorriso` var. `x86_64-unknown-none` target'ı kurulu değil, nightly yok, Limine kurulu değil. Hiçbir şey kurulmadı.
+Makinede durum (2026-11-04): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64` 11.1.2, `gdb`, `xorriso`, Limine 12.9.4 ve `edk2-ovmf` kurulu. `x86_64-unknown-none` target'ı `rustup target add` ile eklendi. Stable ile derleme çalıştı, nightly gerekmedi (toolchain kararı doğrulandı).
 
 ## Kilometre taşları
 
 ### M0: Ortam ve iskelet (~1 hafta)
-- [ ] Target ve Limine kurulumu, `cargo build` ile kernel ELF'i çıkıyor
-- [ ] `make run` (ya da `cargo xtask run`) ile QEMU açılıyor
-- Bitti ölçütü: QEMU açılıyor ve Limine kernel'i yüklüyor (kernel henüz bir şey yapmıyor, takılı kalması normal).
+- [x] Target ve Limine kurulumu, `cargo build` ile kernel ELF'i çıkıyor
+- [x] `./run.sh` ile QEMU açılıyor (`./run.sh debug` GDB için :1234'te bekler)
+- Bitti ölçütü: QEMU açılıyor ve Limine kernel'i yüklüyor. Sağlandı (2026-11-04), kernel seri porta "merhaba kernel" yazdı.
 - Öğrenilen: `no_std`, `no_main`, linker script, ELF, boot protokolü.
+- Not: Rust'ın `x86_64-unknown-none` target'ı varsayılan olarak PIE (ET_DYN) üretir ve Limine bunu reddeder (`PT_DYNAMIC segment missing`). `-C relocation-model=static` ile ET_EXEC üretilince çözüldü (`.cargo/config.toml`).
 
 ### M1: Boot ve seri çıktı (~1-2 hafta)
-- [ ] `_start` giriş noktası, panic handler
-- [ ] 16550 seri port sürücüsü, `println!` benzeri makro
+- [x] `_start` giriş noktası, panic handler (M0'da en basit hâliyle yazıldı)
+- [ ] 16550 seri port sürücüsü (başlatma, "gönderici hazır" kontrolü), `println!` benzeri makro
 - Bitti ölçütü: Terminalde "merhaba kernel" yazısı çıkıyor; kasıtlı `panic!` mesaj ve konumu basıyor.
 - Öğrenilen: Port I/O, `unsafe` sınırı, `core::fmt`, spinlock.
 
