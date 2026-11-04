@@ -1,4 +1,4 @@
-//! Ağ yığını: Ethernet, ARP, IPv4 (bölünme yok), ICMP (yankı), UDP ve UDP soketleri.
+//! Ağ yığını: Ethernet, ARP, IPv4 (bölünme yok), ICMP (yankı), UDP ve UDP soketleri; TCP `tcp.rs`'te.
 //! Sabit adres yapılandırması QEMU'nun kullanıcı modu ağına göre (10.0.2.15/24, ağ geçidi 10.0.2.2).
 //! Gelen paketler `netd` iş parçacığı tarafından (her zamanlayıcı vuruşunda) işlenir.
 
@@ -12,7 +12,7 @@ use crate::sync::SpinLock;
 use crate::syscall::{EADDRINUSE, EHOSTUNREACH, EINTR, EINVAL, EMSGSIZE, ENOTSOCK, ETIMEDOUT};
 use crate::vfs::Errno;
 use crate::waitqueue::WaitQueue;
-use crate::{pit, println, scheduler, virtio_net};
+use crate::{pit, println, scheduler, tcp, virtio_net};
 
 pub const LOCAL_IP: [u8; 4] = [10, 0, 2, 15];
 pub const GATEWAY: [u8; 4] = [10, 0, 2, 2];
@@ -58,6 +58,7 @@ pub fn info() -> Option<([u8; 6], [u8; 4], [u8; 4])> {
 fn netd() {
     loop {
         process_incoming();
+        tcp::tick();
         scheduler::sleep(1);
     }
 }
@@ -90,7 +91,7 @@ fn handle_frame(frame: &[u8]) {
 
 // ---- yardımcılar ----
 
-fn checksum(data: &[u8]) -> u16 {
+pub(crate) fn checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     let mut chunks = data.chunks_exact(2);
     for pair in &mut chunks {
@@ -195,7 +196,7 @@ fn resolve(ip: [u8; 4]) -> Option<[u8; 6]> {
 
 // ---- IPv4 ----
 
-fn send_ip(destination: [u8; 4], protocol: u8, payload: &[u8]) -> Result<(), Errno> {
+pub(crate) fn send_ip(destination: [u8; 4], protocol: u8, payload: &[u8]) -> Result<(), Errno> {
     let broadcast = destination == [255, 255, 255, 255];
     let mac = if broadcast { BROADCAST_MAC } else { resolve(destination).ok_or(EHOSTUNREACH)? };
     let total = 20 + payload.len();
@@ -237,6 +238,7 @@ fn handle_ipv4(packet: &[u8], source_mac: [u8; 6]) {
     match packet[9] {
         PROTOCOL_ICMP => handle_icmp(source, payload),
         PROTOCOL_UDP => handle_udp(source, payload),
+        tcp::PROTOCOL_TCP => tcp::handle_segment(source, payload),
         _ => {}
     }
 }

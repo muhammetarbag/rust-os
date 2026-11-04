@@ -36,6 +36,7 @@ mod syscall;
 mod sysfile;
 mod sysnet;
 mod tarfs;
+mod tcp;
 mod tty;
 mod usertest;
 mod vfs;

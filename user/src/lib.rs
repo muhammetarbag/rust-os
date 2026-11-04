@@ -24,10 +24,15 @@ pub const SYS_TCSETPGRP: u64 = 402;
 pub const SYS_MEMINFO: u64 = 403;
 pub const SYS_PING: u64 = 404;
 pub const SYS_NETINFO: u64 = 405;
+pub const SYS_NETDROP: u64 = 406;
 pub const SYS_SOCKET: u64 = 41;
 pub const SYS_SENDTO: u64 = 44;
 pub const SYS_RECVFROM: u64 = 45;
+pub const SYS_CONNECT: u64 = 42;
+pub const SYS_ACCEPT: u64 = 43;
+pub const SYS_SHUTDOWN: u64 = 48;
 pub const SYS_BIND: u64 = 49;
+pub const SYS_LISTEN: u64 = 50;
 pub const SYS_GETCWD: u64 = 79;
 pub const SYS_CHDIR: u64 = 80;
 pub const SYS_MKDIR: u64 = 83;
@@ -36,6 +41,10 @@ pub const SYS_READDIR: u64 = 400;
 pub const SYS_SLEEP: u64 = 401;
 
 pub const ENOENT: i64 = -2;
+pub const EPIPE: i64 = -32;
+pub const ECONNRESET: i64 = -104;
+pub const ECONNREFUSED: i64 = -111;
+pub const ETIMEDOUT: i64 = -110;
 pub const EBADF: i64 = -9;
 pub const ECHILD: i64 = -10;
 pub const EFAULT: i64 = -14;
@@ -183,6 +192,41 @@ pub fn bind_udp(fd: u64, port: u16) -> i64 {
     syscall(SYS_BIND, fd, address.as_ptr() as u64, address.len() as u64)
 }
 
+/// Yeni bir TCP soketi (dosya tanımlayıcısı ya da negatif hata kodu).
+pub fn socket_tcp() -> i64 {
+    syscall(SYS_SOCKET, 2, 1, 0)
+}
+
+pub fn bind_tcp(fd: u64, port: u16) -> i64 {
+    bind_udp(fd, port) // aynı sistem çağrısı
+}
+
+pub fn listen(fd: u64, backlog: u64) -> i64 {
+    syscall(SYS_LISTEN, fd, backlog, 0)
+}
+
+/// Bağlantı bekler (bloklar). Yeni bağlantının tanımlayıcısını ya da negatif hata kodunu döndürür; karşı taraf `from`'a yazılır.
+pub fn accept(fd: u64, from: &mut ([u8; 4], u16)) -> i64 {
+    let mut address = [0u8; 16];
+    let mut length = 16u32;
+    let result = syscall(SYS_ACCEPT, fd, address.as_mut_ptr() as u64, &mut length as *mut u32 as u64);
+    if result >= 0 {
+        *from = ([address[4], address[5], address[6], address[7]], u16::from_be_bytes([address[2], address[3]]));
+    }
+    result
+}
+
+/// Bağlantı kurulana (ya da reddedilene) kadar bloklar; 0 ya da negatif hata kodu (-111 = reddedildi).
+pub fn connect_tcp(fd: u64, ip: [u8; 4], port: u16) -> i64 {
+    let address = sockaddr(ip, port);
+    syscall(SYS_CONNECT, fd, address.as_ptr() as u64, address.len() as u64)
+}
+
+/// `how`: 0 okuma, 1 yazma (FIN gönderir), 2 ikisi.
+pub fn shutdown(fd: u64, how: u64) -> i64 {
+    syscall(SYS_SHUTDOWN, fd, how, 0)
+}
+
 pub fn sendto_udp(fd: u64, ip: [u8; 4], port: u16, data: &[u8]) -> i64 {
     let address = sockaddr(ip, port);
     syscall6(SYS_SENDTO, fd, data.as_ptr() as u64, data.len() as u64, 0, address.as_ptr() as u64, address.len() as u64)
@@ -212,6 +256,16 @@ pub fn ping(ip: [u8; 4], sequence: u16) -> i64 {
     syscall(SYS_PING, u32::from_le_bytes(ip) as u64, sequence as u64, 0)
 }
 
+/// Test düğmesi: `every` > 0 ise her `every`. TCP segmenti düşürülür (0: kapalı, `u64::MAX`: değiştirme).
+/// (yeniden gönderim sayısı, düşürülen segment sayısı) döndürür.
+pub fn netdrop(every: u64) -> Option<(u32, u32)> {
+    let mut data = [0u8; 8];
+    if syscall(SYS_NETDROP, every, data.as_mut_ptr() as u64, 0) < 0 {
+        return None;
+    }
+    Some((u32::from_le_bytes(data[..4].try_into().ok()?), u32::from_le_bytes(data[4..].try_into().ok()?)))
+}
+
 /// (MAC, kendi IP, ağ geçidi); ağ kartı yoksa `None`.
 pub fn netinfo() -> Option<([u8; 6], [u8; 4], [u8; 4])> {
     let mut data = [0u8; 16];
@@ -237,6 +291,21 @@ pub fn read(fd: u64, buffer: &mut [u8]) -> i64 {
 
 pub fn write(fd: u64, buffer: &[u8]) -> i64 {
     syscall(SYS_WRITE, fd, buffer.as_ptr() as u64, buffer.len() as u64)
+}
+
+/// Tamamı yazılana kadar yazar; başarıda 0, hatada negatif hata kodu.
+pub fn write_all(fd: u64, mut buffer: &[u8]) -> i64 {
+    while !buffer.is_empty() {
+        let count = write(fd, buffer);
+        if count < 0 {
+            return count;
+        }
+        if count == 0 {
+            return -5;
+        }
+        buffer = &buffer[count as usize..];
+    }
+    0
 }
 
 pub fn open(path: &str, flags: u64) -> i64 {

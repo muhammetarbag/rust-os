@@ -47,6 +47,21 @@ pub trait Handle: Send + Sync {
     fn recv_from(&self, _buffer: &mut [u8]) -> Result<(usize, [u8; 4], u16), Errno> {
         Err(ENOTSOCK)
     }
+    // TCP soketleri
+    fn connect(&self, _ip: [u8; 4], _port: u16) -> Result<(), Errno> {
+        Err(ENOTSOCK)
+    }
+    fn listen(&self, _backlog: usize) -> Result<(), Errno> {
+        Err(ENOTSOCK)
+    }
+    /// (yeni bağlantı soketi, karşı tarafın IP adresi, portu)
+    fn accept(&self) -> Result<(Arc<dyn Handle>, [u8; 4], u16), Errno> {
+        Err(ENOTSOCK)
+    }
+    /// 0: okuma, 1: yazma, 2: ikisi
+    fn shutdown(&self, _how: u32) -> Result<(), Errno> {
+        Err(ENOTSOCK)
+    }
 }
 
 /// Süreç başına dosya tanımlayıcı tablosu. `fork` tabloyu kopyalar ama arkadaki nesneler paylaşılır

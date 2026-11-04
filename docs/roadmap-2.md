@@ -18,7 +18,7 @@ Son güncelleme: 2026-11-04. Deponun durumu: çalışma ağacı temiz; özellik 
   git'e girmez), sonra `./run.sh`. Kabuk seri terminalde ve ekrandaki yazı konsolunda; `exit` ile QEMU kapanır.
 - Testler (hepsi şu an geçiyor, her biri 1-3 dakika sürer, sırayla çalıştırılmalı: `disk_test` diski siler):
   `python3 -I tests/shell_test.py` (23 adım), `tcc_test.py` (13), `disk_test.py`, `signal_test.py` (8), `jobs_test.py` (20),
-  `net_test.py` (12). Ayrıca kernel her açılışta kendi testlerini çalıştırır (bellek, scheduler, kullanıcı alanı,
+  `net_test.py` (12), `tcp_test.py` (TCP; `net_test`ten sonra çalıştırılabilir). Ayrıca kernel her açılışta kendi testlerini çalıştırır (bellek, scheduler, kullanıcı alanı,
   dosya sistemi, `cowtest`, `sigtest`, musl C programları); biri düşerse panic eder ve kabuk hiç açılmaz.
 
 ## 1. Şu ana kadar yapılanlar
@@ -47,6 +47,7 @@ M0-M9 sonrası eklenenler (hepsi bitti, testli, commit'li):
 | Arka plan işleri (`&`, `jobs`, `fg`), `wait4` WNOHANG, `/dev/null`, `/dev/zero` | `17dc445` | `m12-arka-plan-isleri.md` |
 | Copy-on-write `fork` (çerçeve paylaşım sayacı, COW sayfa hatası) | `33289b6` | `m13-copy-on-write.md` |
 | Ağ: virtio-net, ARP, IPv4, ICMP, UDP soketleri (`ifconfig`, `ping`, `udpecho`, `udpsend`) | `973387d` | `m14-ag.md` |
+| TCP: durum makinesi, soketler, `nc`, `wget`, `httpd`, `sum`, `netdrop` | (bkz. git log) | `m15-tcp.md` |
 
 Şu an OS'un yapabildikleri: kabukta boru/yönlendirme/arka plan işleri/Ctrl-C; Rust ve (musl ile derlenmiş) C programları;
 OS içinde `tcc` ile C derleyip çalıştırma; `/data` altında kalıcı ext2 disk; ekranda ve seri portta konsol; ağ geçidine
@@ -93,7 +94,7 @@ OS içinde `tcc` ile C derleyip çalıştırma; `/data` altında kalıcı ext2 d
 
 ## 4. Bilinen eksikler (özet; ayrıntılar ilgili notlarda)
 
-TCP/DHCP/DNS yok; kullanıcı sinyal işleyicisi (`sigaction`) yok, `Ctrl-Z`/`bg` yok; ext2'de önbellek, günlük, `rename`, `ftruncate`,
+DHCP/DNS yok; TCP'de tıkanıklık denetimi/SACK/loopback yok (m15-tcp.md); kullanıcı sinyal işleyicisi (`sigaction`) yok, `Ctrl-Z`/`bg` yok; ext2'de önbellek, günlük, `rename`, `ftruncate`,
 zaman damgaları yok; `mprotect` ile COW sayfası salt okunur yapılırsa koruma delinir; gerçek donanım ve SMP desteği yok;
 disk ve ağ sürücülerinde sanal kuyruk kodu kopya; aygıtlar kesme yerine yoklama (polling) kullanıyor; ekran konsolunda imleç ve renk yok.
 
@@ -103,7 +104,9 @@ disk ve ağ sürücülerinde sanal kuyruk kodu kopya; aygıtlar kesme yerine yok
 commit atılır, sonraki maddeye geçilir. Her maddenin "bitti ölçütü", otomatik bir testle (gerçek karşı tarafla ya da kernel açılış
 testiyle) gösterilebilir olmak zorunda. Tahminler kabadır; sıra ve kapsam gerçeğe göre güncellenir.
 
-### A. TCP ve ilk ağ uygulamaları  <- SIRADAKİ (henüz koda başlanmadı; yalnızca tasarım yapıldı)
+### A. TCP ve ilk ağ uygulamaları  <- BİTTİ (2026-11-04; `docs/notes/m15-tcp.md`, `tests/tcp_test.py`)
+Sonuç: tasarım taslağı büyük ölçüde uygulandı; sapmalar: TIME_WAIT atlanmadı (1 sn), 3 yinelenen ACK'te hızlı yeniden gönderim eklendi,
+test için `netdrop` (syscall 406) ve `sum -y` eklendi. Aşağıdaki taslak tarihsel kayıt olarak duruyor.
 - TCP durum makinesi (3'lü el sıkışma, veri, ACK, yeniden gönderim, FIN ile kapanış, RST), pencere/MSS.
 - Linux numaralı `SOCK_STREAM` soketleri: `socket` (type 1), `connect` 42, `accept` 43/`accept4` 288, `listen` 50, `shutdown` 48,
   `read`/`write`/`close` ve `sendto`/`recvfrom` (bağlı soketlerde `write`/`read`'e eşlenir).
@@ -129,7 +132,7 @@ testiyle) gösterilebilir olmak zorunda. Tahminler kabadır; sıra ve kapsam ger
   - Testler: `tests/tcp_test.py` — ana makinede Python HTTP sunucusu/istemcisi, `hostfwd=tcp:127.0.0.1:PORT-:8080`; rastgele 100 KB için
     guest'te `sum` ile bayt toplamı karşılaştırılır.
 
-### B. DHCP ve DNS
+### B. DHCP ve DNS  <- SIRADAKİ
 - DHCP istemcisi (adres, ağ geçidi, DNS sunucusu açılışta öğrenilir; sabit adres yedek olarak kalır).
 - DNS çözümleyici (UDP, A kaydı) ve `nslookup`; `wget`/`nc` ad kabul eder.
 - Bitti ölçütü: Adres DHCP'den gelir (QEMU kullanıcı modu ağı yanıtlar); `nslookup` ana makinenin çözebildiği bir adı
@@ -162,5 +165,4 @@ testiyle) gösterilebilir olmak zorunda. Tahminler kabadır; sıra ve kapsam ger
 1. `cd ~/Work/Yazilim/Projeler/rust-os/.claude/worktrees/m0-boot && git status && git log --oneline | head` (temiz bekleniyor; en üstte "Devir notu" commit'i, altında `f9b118f`).
 2. Bu dosyayı ve `README.md`'yi oku; hafızadaki kayıt (`project-rust-os`) aynı durumu özetler.
 3. İstersen önce hızlı bir sağlık denetimi: `python3 -I tests/shell_test.py` (yaklaşık 2 dakika).
-4. Bölüm 5.A'dan devam et (TCP). İlk adım `src/tcp.rs`'i yazıp `net.rs`'e bağlamak, ardından `sysnet.rs`/`linux.rs`'e soket çağrıları,
-   sonra kullanıcı programları ve `tests/tcp_test.py`.
+4. Bölüm 5.B'den devam et (DHCP ve DNS). A (TCP) bitti.

@@ -21,10 +21,18 @@ const SYS_MEMINFO: u64 = 403;
 /// Bu OS'a özgü: ağ geçidine/bir IPv4 adresine ICMP yankı isteği gönderir (404) ve ağ bilgisini verir (405).
 const SYS_PING: u64 = 404;
 const SYS_NETINFO: u64 = 405;
+/// Bu OS'a özgü: TCP paket kaybı düğmesi ve yeniden gönderim sayaçları (testler için).
+const SYS_NETDROP: u64 = 406;
 const SYS_SOCKET: u64 = 41;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
+const SYS_CONNECT: u64 = 42;
+const SYS_ACCEPT: u64 = 43;
+const SYS_SHUTDOWN: u64 = 48;
 const SYS_BIND: u64 = 49;
+const SYS_LISTEN: u64 = 50;
+const SYS_SETSOCKOPT: u64 = 54;
+const SYS_ACCEPT4: u64 = 288;
 const SYS_FCNTL: u64 = 72;
 const SYS_ACCESS: u64 = 21;
 const SYS_MMAP: u64 = 9;
@@ -433,8 +441,14 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_SENDTO => sysnet::sys_sendto(a, b, c, e, f),
         SYS_RECVFROM => sysnet::sys_recvfrom(a, b, c, e, f),
         SYS_BIND => sysnet::sys_bind(a, b, c),
+        SYS_CONNECT => sysnet::sys_connect(a, b, c),
+        SYS_LISTEN => sysnet::sys_listen(a, b),
+        SYS_ACCEPT | SYS_ACCEPT4 => sysnet::sys_accept(a, b, c),
+        SYS_SHUTDOWN => sysnet::sys_shutdown(a, b),
+        SYS_SETSOCKOPT => 0, // SO_REUSEADDR gibi seçenekler yok sayılır
         SYS_PING => sysnet::sys_ping(a, b),
         SYS_NETINFO => sysnet::sys_netinfo(a),
+        SYS_NETDROP => sysnet::sys_netdrop(a, b),
         SYS_TCSETPGRP => {
             tty::set_foreground(a);
             0
