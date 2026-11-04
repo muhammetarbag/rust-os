@@ -2,7 +2,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
 use crate::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS};
-use crate::{cpu, pic, pit, port, println};
+use crate::{cpu, pic, pit, port, println, scheduler};
 
 const VECTOR_COUNT: usize = 256;
 const STUB_COUNT: usize = 48; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
@@ -204,6 +204,7 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
         VECTOR_TIMER => {
             pit::tick();
             pic::end_of_interrupt(frame.vector as u8);
+            scheduler::on_tick();
         }
         VECTOR_KEYBOARD => {
             let scancode = unsafe { port::inb(0x60) };

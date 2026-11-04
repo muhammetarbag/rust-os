@@ -56,9 +56,9 @@ Makinede durum (2026-11-04): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64`
 - Öğrenilen: Sanal bellek, TLB, allocator tasarımı.
 
 ### M4: Görevler ve zamanlayıcı (~3-4 hafta)
-- [ ] Kernel thread'leri, context switch (assembly)
-- [ ] Preemptive round-robin scheduler (timer kesmesiyle)
-- Bitti ölçütü: İki thread aynı anda ayrı satırlar basıyor ve birbirini bloklamıyor.
+- [x] Kernel thread'leri, context switch (assembly)
+- [x] Preemptive round-robin scheduler (timer kesmesiyle)
+- Bitti ölçütü: İki thread aynı anda ayrı satırlar basıyor ve birbirini bloklamıyor. Sağlandı (2026-11-04): iki yoğunluk döngüsü birlikte ilerledi, `sleep`/`exit` ve yığın geri kazanımı test edildi; ayrıntı: `notes/m4-gorevler.md`.
 - Öğrenilen: Register kaydetme, stack'ler, senkronizasyon ilkelleri.
 
 ### M5: Kullanıcı alanı ve sistem çağrıları (~6-10 hafta)

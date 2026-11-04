@@ -13,6 +13,8 @@ mod pic;
 mod pit;
 mod pmm;
 mod port;
+mod schedtest;
+mod scheduler;
 mod serial;
 mod sync;
 mod vmm;
@@ -48,11 +50,14 @@ pub extern "C" fn _start() -> ! {
     );
     memtest::run();
 
+    scheduler::init();
     cpu::enable_interrupts();
     while pit::ticks() < TIMER_HZ as u64 {
         cpu::halt();
     }
     println!("zamanlayici calisiyor: {} tick = 1 saniye", pit::ticks());
+
+    schedtest::run();
 
     cpu::halt_loop()
 }
