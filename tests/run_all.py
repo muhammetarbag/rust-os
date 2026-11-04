@@ -1,0 +1,36 @@
+"""Tüm testleri sırayla çalıştırır ve özet basar. Kullanım: python3 -I tests/run_all.py [test_adı ...]
+
+Testler tek QEMU/disk paylaştığı için paralel koşturulamaz (disk_test ve tools_test diski sıfırlar).
+Her testin çıktısı LOG_DIR (varsayılan /tmp/rustos-tests) altında <ad>.log olarak saklanır.
+Çıkış kodu: hepsi geçtiyse 0, değilse düşen test sayısı.
+"""
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.environ.get("LOG_DIR", "/tmp/rustos-tests")
+ALL = [
+    "shell_test", "tcc_test", "disk_test", "signal_test", "jobs_test", "net_test", "tcp_test", "dhcp_test",
+    "sigh_test", "jobctl_test", "tools_test", "cache_test", "stack_test", "kstack_test", "irq_test", "smp_test",
+]
+
+
+def main():
+    names = sys.argv[1:] or ALL
+    os.makedirs(LOG_DIR, exist_ok=True)
+    results = []
+    for name in names:
+        started = time.time()
+        with open(os.path.join(LOG_DIR, name + ".log"), "wb") as log:
+            code = subprocess.call([sys.executable, "-I", os.path.join(HERE, name + ".py")], stdout=log, stderr=subprocess.STDOUT)
+        results.append((name, code, time.time() - started))
+        print(f"{'gecti' if code == 0 else 'DUSTU'}  {name:<14} {results[-1][2]:6.0f} sn  (cikis {code})", flush=True)
+    failed = [name for name, code, _ in results if code != 0]
+    print(f"\n{len(results) - len(failed)}/{len(results)} test gecti" + (f"; dusenler: {', '.join(failed)}; kayitlar: {LOG_DIR}" if failed else ""))
+    return len(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

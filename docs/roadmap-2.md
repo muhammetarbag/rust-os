@@ -171,7 +171,7 @@ test için `netdrop` (syscall 406) ve `sum -y` eklendi. Aşağıdaki taslak tari
 - Sonuç: F1 kullanıcı yığını büyümesi, F2 çekirdek yığını koruma sayfaları, F3 ağ alım kesmesi (+ µs saati), F4 ikinci çekirdek;
   ayrıntı ve sınırlar `docs/notes/m20-saglamlastirma.md`.
 
-### G. Olası sonraki işler (henüz planlanmadı; ihtiyaca göre seçilir)
+### G. Olası sonraki işler  <- `docs/roadmap-3.md`'ye taşındı ve sıralandı (aşağıdaki liste tarihsel)
 - Gerçek SMP (m20 F4'ün sınırları): CPU başına GDT/TSS/IDT, yerel APIC zamanlayıcı, çalışma kuyruğu, çok çekirdek güvenli kilitler, TLB shootdown.
 - Disk için kesme/DMA tamamlanma bildirimi, ağ gönderiminde kesme; `poll`/`select` (şimdilik `nc` gibi araçlar iki süreç kullanıyor).
 - TCP: tıkanıklık denetimi, SACK, loopback; DNS: önbellek, TCP'ye geçiş; DHCP kira yenileme; `ed` için regex, `sh` için `;`/`&&`/değişken.
@@ -179,8 +179,8 @@ test için `netdrop` (syscall 406) ve `sum -y` eklendi. Aşağıdaki taslak tari
 
 ## 6. Yeni oturumda nasıl devam edilir
 
-1. `cd ~/Work/Yazilim/Projeler/rust-os/.claude/worktrees/m0-boot && git status && git log --oneline | head` (temiz bekleniyor; en üstte F4 (SMP) commit'i).
+1. `cd ~/Work/Yazilim/Projeler/rust-os/.claude/worktrees/m0-boot && git status && git log --oneline | head` (temiz bekleniyor).
 2. Bu dosyayı ve `README.md`'yi oku; hafızadaki kayıt (`project-rust-os`) aynı durumu özetler.
 3. İstersen önce hızlı bir sağlık denetimi: `python3 -I tests/shell_test.py` (yaklaşık 2 dakika).
-4. Bölüm 5'teki A-F bitti; devam için bölüm 5.G'deki adaylardan birini seç (ya da kullanıcıya sor). Her maddede yöntem aynı: önce okuma,
+4. Bölüm 5'teki A-F bitti; devam için `docs/roadmap-3.md`'ye bak (sıradaki işler orada; 5.G adayları oraya taşındı). Her maddede yöntem aynı: önce okuma,
    küçük adımlar, gerçek karşı tarafla test, testi bilerek bozup düştüğünü görme, not, commit.

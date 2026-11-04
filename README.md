@@ -59,6 +59,9 @@ python3 -I tests/irq_test.py     # ağ kesmesi: aynı ping kesme açık/kapalı 
 python3 -I tests/smp_test.py     # QEMU -smp 2: ikinci çekirdek çalışıyor (nabız sayacı)
 ```
 
+Hepsini sırayla koşturup özet almak için: `python3 -I tests/run_all.py` (ya da `run_all.py shell_test tcp_test` ile seçerek).
+Yol haritası: `docs/roadmap-3.md`.
+
 ## Dizin yapısı
 
 | Yol | İçerik |

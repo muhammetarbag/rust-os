@@ -1,0 +1,71 @@
+# Yol haritası 3
+
+`docs/roadmap.md` (M0-M9) ve `docs/roadmap-2.md` (A-F) tamamen bitti. Bu dosya sıradaki yolu tutar. Sıra Claude'un önerisidir
+(kullanıcı "bir süre senin önerilerinle gidelim" dedi, 2026-11-05); çalışma biçimi roadmap-2 bölüm 5 başındakiyle aynı:
+küçük adımlar, gerçek karşı tarafla test, testi bilerek bozup düştüğünü görme, `docs/notes/` altına not, README/roadmap/hafıza
+güncelleme, commit. `main`'e merge, push ve sistem paketi kurulumu hâlâ kullanıcıya sorulur.
+
+Devir için önce `docs/roadmap-2.md` bölüm 0-4 (mimari, tuzaklar) okunur; bu dosya yalnızca "sırada ne var" sorusunu yanıtlar.
+
+## Sıra ve gerekçe
+
+| # | Madde | Neden bu sırada |
+|---|---|---|
+| H0 | Test koşucusu (`tests/run_all.py`) | Artık 16 test var; her maddeden sonra regresyon tek komut olmalı. Yarım saatlik iş. |
+| H1 | `poll`/`select` | Gerçek programların neredeyse hepsi ister; `nc` gibi araçlar şimdi iki süreçle hile yapıyor. Sonraki maddelerin (busybox, sunucular) önkoşulu. |
+| H2 | Kabuk betikleri | `;` `&&` `||`, değişkenler, glob, `sh dosya`. Günlük kullanımda en çok hissedilen eksik; testleri de betikle yazılabilir kılar. |
+| H3 | busybox uyumluluğu | Gerçek, büyük bir statik ikilinin çalışması çekirdeğin Linux uyumluluğunun en sert testi; eksik syscall listesini kendisi çıkarır. M8'de ertelenmişti. |
+| H4 | Ağ cilası | TCP Reno tıkanıklık denetimi, loopback (127.0.0.1), DHCP kira yenileme, DNS önbellek + CNAME. |
+| H5 | Disk kesmesi ve gerçek `fsync` | Disk yoklama yerine kesmeyle; yazma önbelleği + `fsync` anlam kazanır. |
+| H6 | Gerçek SMP | En öğretici ama en pahalı; kilit disiplininin tamamını yeniden gözden geçirir. Hepsinin sonuna, diğerleri oturduktan sonra. |
+
+Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşülür.
+
+## H0. Test koşucusu  <- BİTTİ (2026-11-05)
+- `tests/run_all.py`: tüm testleri sırayla koşturur, özet basar, düşen sayısını çıkış koduyla döner.
+
+## H1. poll / select  <- SIRADA
+- Linux numaraları: `poll` 7, `ppoll` 271, `select` 23, `pselect6` 270 (`epoll` bu madde dışında).
+- `Handle`'a hazır olma sorgusu (okunabilir / yazılabilir / kapandı / hata) eklenir: boru, TTY, `/dev/null`, UDP ve TCP soketleri,
+  normal dosyalar (hep hazır).
+- Beklemek için tek bir genel uyandırma kuyruğu: durum değiştiren her yer (boru yazma/kapanma, TTY girdisi, soket olayları)
+  onu bildirir; `poll` hazır olanı kontrol eder, yoksa kuyrukta zaman aşımıyla bekler ve yeniden kontrol eder. Basit ve doğru; ince
+  taneli kuyruk sonraya.
+- Sinyal gelirse `EINTR` (SA_RESTART bu çağrılarda yeniden başlamaz, Linux gibi); zaman aşımı 0 / sonsuz / ms doğru.
+- Bitti ölçütü: C programı `select` ile stdin + boru + TCP soketini birlikte bekler; Rust tarafında `poll` kütüphane sarmalayıcısı;
+  `nc` tek süreçle çalışır; ana makine tarafı gerçek karşı taraf (TCP). Zaman aşımı, Ctrl-C ve kapanan uç (`POLLHUP`) ayrı adımlarla sınanır.
+
+## H2. Kabuk betikleri
+- `;`, `&&`, `||`, `$DEĞİŞKEN`, `$?`, `VAR=değer`, `export`, tek/çift tırnak, `*` ve `?` glob, `#` yorum, `sh dosya` ile betik çalıştırma,
+  `#!` satırı (çekirdekte `execve`), `if/then/else/fi`, `for ... in ...; do ...; done`, `while`.
+- Bitti ölçütü: OS içinde yazılan betik (`ed` ile) çalışır; koşul, döngü ve glob içeren betik doğru çıktıyı verir; `shell_test` düşmez.
+
+## H3. busybox uyumluluğu
+- Statik musl ile busybox derle (`tools/build-busybox.sh`, indirme gerektirir; sağlama toplamı güvenilir bir referansla doğrulanamıyorsa
+  roadmap-2'deki gibi not düşülür), initrd'ye `/bin/busybox` ve birkaç bağ (`ash`, `ls`, `grep`, `sed`, `awk`, `find`, `xargs`, `tar` ...).
+- Eksik syscall'lar bu işin çıktısıdır: çalıştır, düşen syscall'ı ekle, tekrarla.
+- Bitti ölçütü: `busybox ash` açılır; en az 15 applet (`sed`, `awk`, `find`, `xargs`, `tar`, `grep`, `sort`, `wc`, `cut`, `tr`, `diff` ...)
+  kendi testlerini ana makinedeki çıktıyla karşılaştırarak geçer.
+
+## H4. Ağ cilası
+- TCP Reno (yavaş başlangıç, tıkanıklık sakınma, hızlı kurtarma); `netdrop` ile kayıplı hatta ölçülebilir iyileşme.
+- Loopback (`127.0.0.1`): aynı makinede `httpd` + `wget`; ana makineye bağımlılığı olmayan test.
+- DHCP kira yenileme; DNS önbellek, CNAME takibi.
+- Bitti ölçütü: Her biri sayaç ya da zamanla gösterilir (tıkanıklık penceresi evrimi, loopback transferi, yenileme paketi, önbellek isabeti).
+
+## H5. Disk kesmesi ve gerçek fsync
+- virtio-blk tamamlanma kesmesi (yoklama yerine uyuma); isteğe bağlı: ext2 yazma önbelleği (geri yazma) + `fsync`/`sync`.
+- Bitti ölçütü: Disk G/Ç sırasında CPU başka göreve geçer (ölçülür); `fsync` sonrası çökme benzetimi (QEMU'yu sert öldürme) tutarlı;
+  `e2fsck` temiz.
+
+## H6. Gerçek SMP
+- Aşamalar: CPU başına GDT/TSS/IDT ve yerel APIC zamanlayıcı → tek kilitle (büyük çekirdek kilidi) iki CPU'da görev çalıştırma →
+  çalışma kuyruğu ve ince taneli kilitler → TLB shootdown.
+- Bitti ölçütü: İki CPU'da aynı anda iki yoğunluk döngüsü gerçekten paralel ilerler (toplam hız ~2x); mevcut tüm testler `-smp 2` ile de
+  geçer; `boot-hunt.py` ile `-smp 2` yüzlerce açılışta hatasız.
+
+## Kayıt defteri (bitenler)
+
+| Madde | Tarih | Commit | Not |
+|---|---|---|---|
+| H0 | 2026-11-05 | (bu commit) | `tests/run_all.py` |
