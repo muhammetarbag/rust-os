@@ -2,8 +2,8 @@
 
 Bu dosya iki iş görür: (1) şu ana kadar ne yapıldığının özeti, (2) bundan sonraki yol. Yeni bir oturum açan biri (ya da
 Claude) önce burayı, sonra `README.md`'yi ve gerekirse `docs/notes/` altındaki ilgili notu okuyarak devam edebilir.
-Son güncelleme: 2026-11-04. Deponun durumu: çalışma ağacı temiz; özellik commit'leri `f9b118f`'e kadar (20 commit), bunun
-üstünde bu devir notunu ekleyen "Devir notu" commit'i var (toplam 21).
+Son güncelleme: 2026-11-05. Bölüm 5'teki A-F maddelerinin hepsi bitti (TCP, DHCP/DNS, sinyaller, araçlar, depolama,
+sağlamlaştırma/SMP başlangıcı); her biri ayrı commit'te, notu `docs/notes/m15`-`m20` altında. Sıradaki iş için bölüm 5 sonuna bakın.
 
 ## 0. Hızlı bakış
 
@@ -18,7 +18,7 @@ Son güncelleme: 2026-11-04. Deponun durumu: çalışma ağacı temiz; özellik 
   git'e girmez), sonra `./run.sh`. Kabuk seri terminalde ve ekrandaki yazı konsolunda; `exit` ile QEMU kapanır.
 - Testler (hepsi şu an geçiyor, her biri 1-3 dakika sürer, sırayla çalıştırılmalı: `disk_test` diski siler):
   `python3 -I tests/shell_test.py` (23 adım), `tcc_test.py` (13), `disk_test.py`, `signal_test.py` (8), `jobs_test.py` (20),
-  `net_test.py` (12), `tcp_test.py` (TCP), `dhcp_test.py` (DHCP + DNS), `sigh_test.py` (sinyal işleyicileri), `jobctl_test.py` (iş denetimi), `tools_test.py` (araçlar + ed; diski sıfırlar, ana makinede e2fsck), `cache_test.py` (ext2 blok önbelleği). Ayrıca kernel her açılışta kendi testlerini çalıştırır (bellek, scheduler, kullanıcı alanı,
+  `net_test.py` (12), `tcp_test.py` (TCP), `dhcp_test.py` (DHCP + DNS), `sigh_test.py` (sinyal işleyicileri), `jobctl_test.py` (iş denetimi), `tools_test.py` (araçlar + ed; diski sıfırlar, ana makinede e2fsck), `cache_test.py` (ext2 blok önbelleği), `stack_test.py` (kullanıcı yığını büyümesi), `kstack_test.py` (çekirdek yığını koruma sayfası; taşmada QEMU'yu kendisi öldürür), `irq_test.py` (ağ kesmesi), `smp_test.py` (`-smp 2`). Ayrıca kernel her açılışta kendi testlerini çalıştırır (bellek, scheduler, kullanıcı alanı,
   dosya sistemi, `cowtest`, `sigtest`, musl C programları); biri düşerse panic eder ve kabuk hiç açılmaz.
 
 ## 1. Şu ana kadar yapılanlar
@@ -53,7 +53,8 @@ M0-M9 sonrası eklenenler (hepsi bitti, testli, commit'li):
 | RTC saati, zaman damgaları, `rename`/`ftruncate`/`utimensat`, `cp mv sort ... ed` | `e1c4654` | `m18-dosya-araclari.md` |
 | Ortak virtqueue modülü, ext2 blok önbelleği, `diskstat` | `3ca226a` | `m19-depolama-cilasi.md` |
 | Kullanıcı yığını büyümesi, çekirdek yığını koruma sayfaları | `40915b4` | `m20-saglamlastirma.md` (F1, F2) |
-| Ağ kesmesi (virtio-net alım IRQ'su), µs saati (TSC), `netirq` | (bkz. git log) | `m20-saglamlastirma.md` (F3) |
+| Ağ kesmesi (virtio-net alım IRQ'su), µs saati (TSC), `netirq` | `3620b52` | `m20-saglamlastirma.md` (F3) |
+| SMP başlangıcı: ikinci çekirdek çalışıyor (`cpuinfo`) | (bkz. git log) | `m20-saglamlastirma.md` (F4) |
 
 Şu an OS'un yapabildikleri: kabukta boru/yönlendirme/arka plan işleri/Ctrl-C; Rust ve (musl ile derlenmiş) C programları;
 OS içinde `tcc` ile C derleyip çalıştırma; `/data` altında kalıcı ext2 disk; ekranda ve seri portta konsol; ağ geçidine
@@ -100,8 +101,11 @@ OS içinde `tcc` ile C derleyip çalıştırma; `/data` altında kalıcı ext2 d
 
 ## 4. Bilinen eksikler (özet; ayrıntılar ilgili notlarda)
 
-DHCP'de kira yenileme, DNS'te TCP/önbellek/CNAME yok; TCP'de tıkanıklık denetimi/SACK/loopback yok (m15-tcp.md); sigaltstack/sigsuspend/gerçek zamanlı sinyal kuyruğu yok (m17); ext2'de günlük yok, yalnızca okuma için yazma-geçişli blok önbelleği var (m19); `mprotect` ile COW sayfası salt okunur yapılırsa koruma delinir; gerçek donanım ve SMP desteği yok;
-aygıtlar kesme yerine yoklama (polling) kullanıyor; ekran konsolunda imleç ve renk yok.
+DHCP'de kira yenileme, DNS'te TCP/önbellek/CNAME yok; TCP'de tıkanıklık denetimi/SACK/loopback yok (m15-tcp.md); sigaltstack/sigsuspend/gerçek zamanlı sinyal kuyruğu yok (m17); ext2'de günlük yok, yalnızca okuma için yazma-geçişli blok önbelleği var (m19); `mprotect` ile COW sayfası salt okunur yapılırsa koruma delinir; gerçek donanım desteği yok;
+SMP yalnızca "ikinci çekirdek çalışıyor" gösterisi (scheduler/kilitler tek çekirdeklik varsayar, m20 F4); disk ve ağ gönderimi kesme yerine yoklama
+kullanıyor (ağ alımı kesmeli, m20 F3); kernel yığını sabit 64 KiB; ekran konsolunda imleç ve renk yok.
+AÇIK SORUN: 16 testlik son regresyonda bir kez, `disk_test`in ikinci açılışında kernel'in kendi `cowtest` adımında sistem donmuştu; 17+ yeniden açılışta tekrarlanmadı
+(ayrıntı ve yakalama yöntemi: `docs/notes/m20-saglamlastirma.md`, "Regresyon ve bilinen aralıklı sorun"). Yeni iş başlamadan önce araştırılmalı.
 
 ## 5. Yol (sırayla ilerlenir)
 
@@ -159,15 +163,24 @@ test için `netdrop` (syscall 406) ve `sum -y` eklendi. Aşağıdaki taslak tari
 - ext2 için blok önbelleği (okuma); `rename`/`ftruncate`/zaman damgaları D'de yapıldı.
 - Bitti ölçütü: Aynı iş yükü önbellekle belirgin biçimde az disk isteği yapar (sayaçla gösterilir); disk testi ve `e2fsck` temiz.
 
-### F. Sağlamlaştırma (sırası boşluklara göre)  <- SIRADAKİ
+### F. Sağlamlaştırma (sırası boşluklara göre)  <- BİTTİ (2026-11-05; `docs/notes/m20-saglamlastirma.md`; testler: `stack_test`, `kstack_test`, `irq_test`, `smp_test`)
 - Kernel yığınlarına koruma sayfası, taşma tespiti; kullanıcı yığını büyümesi (isteğe bağlı sayfa).
 - Kesme tabanlı aygıt G/Ç (en az ağ için) ve ağ gecikmesini düşürme.
 - Fırsat olursa: SMP (ikinci çekirdeği uyandırma) başlangıcı.
 - Bitti ölçütü: Her biri ayrı bir testle gösterilir; SMP yalnızca ikinci çekirdeğin çalıştığını göstermekle sınırlı.
+- Sonuç: F1 kullanıcı yığını büyümesi, F2 çekirdek yığını koruma sayfaları, F3 ağ alım kesmesi (+ µs saati), F4 ikinci çekirdek;
+  ayrıntı ve sınırlar `docs/notes/m20-saglamlastirma.md`.
+
+### G. Olası sonraki işler (henüz planlanmadı; ihtiyaca göre seçilir)
+- Gerçek SMP (m20 F4'ün sınırları): CPU başına GDT/TSS/IDT, yerel APIC zamanlayıcı, çalışma kuyruğu, çok çekirdek güvenli kilitler, TLB shootdown.
+- Disk için kesme/DMA tamamlanma bildirimi, ağ gönderiminde kesme; `poll`/`select` (şimdilik `nc` gibi araçlar iki süreç kullanıyor).
+- TCP: tıkanıklık denetimi, SACK, loopback; DNS: önbellek, TCP'ye geçiş; DHCP kira yenileme; `ed` için regex, `sh` için `;`/`&&`/değişken.
+- `main` dalına merge ve uzak depo (remote) kararı kullanıcıya ait.
 
 ## 6. Yeni oturumda nasıl devam edilir
 
-1. `cd ~/Work/Yazilim/Projeler/rust-os/.claude/worktrees/m0-boot && git status && git log --oneline | head` (temiz bekleniyor; en üstte "Devir notu" commit'i, altında `f9b118f`).
+1. `cd ~/Work/Yazilim/Projeler/rust-os/.claude/worktrees/m0-boot && git status && git log --oneline | head` (temiz bekleniyor; en üstte F4 (SMP) commit'i).
 2. Bu dosyayı ve `README.md`'yi oku; hafızadaki kayıt (`project-rust-os`) aynı durumu özetler.
 3. İstersen önce hızlı bir sağlık denetimi: `python3 -I tests/shell_test.py` (yaklaşık 2 dakika).
-4. Bölüm 5.F'den devam et (sağlamlaştırma). A (TCP), B (DHCP/DNS), C (sinyaller), D (araçlar) ve E (depolama) bitti.
+4. Bölüm 5'teki A-F bitti; devam için bölüm 5.G'deki adaylardan birini seç (ya da kullanıcıya sor). Her maddede yöntem aynı: önce okuma,
+   küçük adımlar, gerçek karşı tarafla test, testi bilerek bozup düştüğünü görme, not, commit.

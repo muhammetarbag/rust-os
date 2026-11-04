@@ -33,6 +33,7 @@ mod ramfs;
 mod schedtest;
 mod scheduler;
 mod serial;
+mod smp;
 mod signal;
 mod sync;
 mod syscall;
@@ -99,6 +100,7 @@ pub extern "C" fn _start() -> ! {
     }
     time::set_tsc_rate(time::rdtsc() - tsc_start, pit::ticks() - tick_start);
     println!("zamanlayici calisiyor: {} tick = 1 saniye", pit::ticks());
+    smp::init();
 
     schedtest::run();
     usertest::run();

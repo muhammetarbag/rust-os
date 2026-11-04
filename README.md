@@ -20,7 +20,7 @@ Araçlar: `cp mv touch truncate date ls -l head tail sort uniq tee more` ve sat�
 Ağ var: virtio-net, ARP/IPv4/ICMP/UDP (`ping`, UDP soketleri; QEMU kullanıcı modu ağı, guest 10.0.2.15): `ifconfig`, `ping 10.0.2.2`, `udpecho`, `udpsend`.
 TCP de var (el sıkışma, pencere, yeniden gönderim, FIN/RST; `SOCK_STREAM` soketleri): `nc`, `wget http://IP[:PORT]/yol [DOSYA]`, `httpd PORT`, `sum`.
 Adres, ağ geçidi ve DNS açılışta DHCP ile öğrenilir; `nslookup AD`, `wget`/`nc`/`ping` ad kabul eder (DNS sunucusu `/tmp/resolv.conf` ile değiştirilebilir).
-Henüz yok: çok çekirdek.
+Çok çekirdek: yalnızca ikinci çekirdeğin uyandırıldığını gösteren bir başlangıç var (`QEMU_EXTRA="-smp 2"`); scheduler tek çekirdeklidir.
 
 ## Çalıştırma
 
@@ -56,6 +56,7 @@ python3 -I tests/cache_test.py   # ext2 blok önbelleği: aynı iş yükünde di
 python3 -I tests/stack_test.py   # kullanıcı yığını 8 MiB'a kadar büyür, sınır aşımı SIGSEGV, bellek sızmaz
 python3 -I tests/kstack_test.py  # çekirdek yığını koruma sayfası: taşma açık mesajla durur
 python3 -I tests/irq_test.py     # ağ kesmesi: aynı ping kesme açık/kapalı (µs hassasiyetli RTT)
+python3 -I tests/smp_test.py     # QEMU -smp 2: ikinci çekirdek çalışıyor (nabız sayacı)
 ```
 
 ## Dizin yapısı

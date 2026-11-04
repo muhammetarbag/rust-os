@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use limine::memory_map::Entry;
-use limine::request::{FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker, RequestsStartMarker, StackSizeRequest};
+use limine::request::{FramebufferRequest, HhdmRequest, MemoryMapRequest, ModuleRequest, MpRequest, RequestsEndMarker, RequestsStartMarker, StackSizeRequest};
 use limine::BaseRevision;
 
 const KERNEL_STACK_SIZE: u64 = 256 * 1024;
@@ -33,6 +33,10 @@ static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MP_REQUEST: MpRequest = MpRequest::new();
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
@@ -94,4 +98,9 @@ pub fn memory_map() -> &'static [&'static Entry] {
         .get_response()
         .expect("Limine bellek haritasi cevabi yok")
         .entries()
+}
+
+/// Limine'in çok çekirdek bilgisi (yoksa tek çekirdek).
+pub fn mp_response() -> Option<&'static limine::response::MpResponse> {
+    MP_REQUEST.get_response()
 }

@@ -56,3 +56,24 @@ Bu not F maddesinin parçalarını sırayla toplar; her parçanın ayrı testi v
 - `netd` hâlâ tek iş parçacığı; TCP zamanlayıcı çözünürlüğü hâlâ 10 ms (RTO 1 sn+). Zaman damgası TSC'ye dayalı kalibrasyon gerçek donanımda frekans değişimlerine karşı kırılgan olabilir (QEMU'da sanal saat izlenir).
 - Bulgu (tcp_test): F3 sonrası `tcp_test`teki kayıplı indirme (`netdrop 7`) takıldı. Nedeni kesme yolu değil, kayıp düğmesinin kesinlikle periyodik olmasıydı (her 7. olay): olay sırası sabitlenince (kesme açıkken paket işleme zamanlaması değişti) konak tarafındaki (QEMU slirp) yeniden gönderilen aynı segment hep düşüyor ve slirp'in üstel yeniden gönderim geri çekilmesi 300 sn'de bile bitirtmiyordu (yoklama kipinde aynı yük 39 sn sürmüştü). Kesme açıkken `netdrop 25` 9 sn, kayıpsız 0,1 sn'de bitti. Düğme sabit tohumlu sözde rastgele (xorshift, ortalama 1/N) yapıldı; sonra `tcp_test` kesme açıkken geçti. Ders: periyodik kayıp, gerçek ağları taklit etmez ve test sonucunu olay sırasına bağlı yapar.
 - Regresyon: `shell_test`, `tcc_test`, `disk_test`, `signal_test`, `jobs_test`, `net_test`, `dhcp_test`, `sigh_test`, `jobctl_test`, `tools_test`, `cache_test`, `stack_test`, `kstack_test`, `irq_test` tam regresyonda geçti; `tcp_test` rastgele kayıp düzeltmesinden sonra ayrıca yeniden koşturulup geçti.
+
+## F4. SMP başlangıcı: ikinci çekirdeği uyandırma
+
+### Ne yapıldı
+- Limine'den çok çekirdek isteği (`MpRequest`); `smp::init` (zamanlayıcı testinden sonra, kesmeler açıkken) BSP dışındaki her çekirdeğe (AP) `goto_address` yazar. AP'ler Limine'in verdiği yığında, 64 bit kipte, kesmeler kapalı çalışmaya başlar ve `ap_main`e girer: ortak bir sayaca "geldim" yazar, sonra bir "nabız" sayacını sonsuza kadar artırır.
+- BSP en çok 1 sn bekler ve `smp: N cekirdek (BSP + M ek cekirdek calisiyor)` yazar. `cpuinfo` (sistem çağrısı 410) çekirdek sayısını, çalışan AP sayısını ve nabız sayacını verir; iki çağrı arasında nabız artıyorsa AP gerçekten kod çalıştırıyordur.
+- Varsayılan `./run.sh` tek çekirdeklidir (`smp: 1 cekirdek (BSP + 0 ...)`); ek çekirdek için `QEMU_EXTRA="-smp 2"`.
+
+### Nasıl doğrulandı (`tests/smp_test.py`, `-smp 2`)
+- Açılış günlüğü `smp: 2 cekirdek (BSP + 1 ek cekirdek calisiyor)` der; `cpuinfo` `cekirdek=2 calisan_ap=1` gösterir; yarım saniye arayla nabız yüz binlerce artar; kabuk ve ağ (`ping`) AP çalışırken sağlam.
+- Negatif kontrol: AP'leri başlatma (`goto_address.write`) atlanınca açılış satırı, `cpuinfo` ve nabız kontrolleri düştü (nabız 0 → 0).
+
+### Sınırlar (bilinçli)
+- Kapsam yalnızca "ikinci çekirdek çalışıyor"u göstermek: AP'ler kendi GDT/IDT/TSS'sini kurmaz (Limine'inkini kullanır), kesme almaz (kesmeler kapalı), scheduler'a katılmaz, hiçbir iş yapmaz. Çekirdeğin geri kalanı hâlâ tek çekirdek varsayar: `SpinLock` yalnızca kesmeleri kapatır (gerçek çok çekirdekte karşılıklı dışlama sağlamaz, bir atomik bayrak spin'i var ama kesme-güvenliği tek CPU için), çekirdek yığın/TLB boşaltma (shootdown), APIC/IPI, CPU başına veri ve yerel zamanlayıcı yok.
+- Gerçek SMP için sırayla: CPU başına GDT/TSS/IDT, yerel APIC zamanlayıcı, CPU başına çalışma kuyruğu ve "geçerli görev", kilitlerin çok çekirdek güvenli denetlenmesi, TLB shootdown, PIC yerine IOAPIC.
+
+## Regresyon ve bilinen aralıklı sorun
+
+- Son tam regresyon (F4 dahil, 16 test): 15'i ilk koşuda geçti. `disk_test` bir kez, ikinci açılışta (kalıcı disk) çekirdeğin KENDİ açılış testinde takıldı ve kabuk açılmadı: günlük `cowtest(cocuk): ilk=42305 sonra=42303 okuma=42303 get0=9 deger=2` satırında kesiliyor, ebeveynin "cowtest: fork N cerceve harcadi" satırı hiç gelmedi (çocuk yazıp çıkmış, ebeveyn devam etmemiş; tüm sistem donmuş görünüyor, panik mesajı yok). Aynı test üç kez daha koşturuldu ve geçti; ayrıca 14 ardışık yalın açılışta (QEMU monitörü açık, takılırsa CPU/PIC dökümü alacak şekilde) takılma olmadı. Yani sıklık kabaca 60 açılışta 1 ya da daha az.
+- Neden bulunamadı: Tek gözlem, tekrar üretilemedi, takılma anında CPU durumu alınamadı. Şüphe edilebilecek yeni yollar: F2 (koruma sayfaları: `vmm::unmap`/`map` ve TLB), F3 (kesme işleyicisinin `wake_sleeping` ile scheduler kilidini alması), F1 (sayfa hatasında yığın büyütme). Hiçbiri kanıtlanmadı; aynı kernel testi önceki yüzlerce açılışta (A-E sırasında) hiç takılmamıştı, bu yüzden F1-F4 sonrası bir gerileme olabilir.
+- Nasıl yakalanır: `$CLAUDE_JOB_DIR/tmp/hunt.py` benzeri bir döngüyle çok sayıda açılış yapıp (`QEMU_EXTRA="-monitor unix:SOKET,server,nowait"`), "RustOS kabugu" 150 sn içinde gelmezse monitörden `info registers`, `info pic`, `x/12i $rip-24` alınmalı; kilit tutan kodu görmek için `RIP`in kernel imzasıyla eşleştirilmesi gerekir.
