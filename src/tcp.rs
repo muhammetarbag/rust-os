@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 use crate::files::Handle;
-use crate::net::{self, LOCAL_IP};
+use crate::net;
 use crate::sync::SpinLock;
 use crate::syscall::{EADDRINUSE, EINTR, EINVAL, EPIPE, ETIMEDOUT};
 use crate::syscall::{ECONNREFUSED, ECONNRESET, EISCONN, ENOTCONN};
@@ -131,7 +131,7 @@ fn build_segment(
         segment.extend_from_slice(&(MSS as u16).to_be_bytes());
     }
     segment.extend_from_slice(data);
-    let sum = tcp_checksum(LOCAL_IP, remote_ip, &segment);
+    let sum = tcp_checksum(net::local_ip(), remote_ip, &segment);
     segment[16..18].copy_from_slice(&sum.to_be_bytes());
     segment
 }
@@ -763,7 +763,7 @@ fn accept_syn(listener: Arc<Listener>, source: [u8; 4], source_port: u16, seg: &
 
 /// IPv4 yükünden gelen bir TCP segmenti (`net::handle_ipv4` çağırır).
 pub fn handle_segment(source: [u8; 4], packet: &[u8]) {
-    if packet.len() < 20 || tcp_checksum(source, LOCAL_IP, packet) != 0 {
+    if packet.len() < 20 || tcp_checksum(source, net::local_ip(), packet) != 0 {
         return;
     }
     if lose() {

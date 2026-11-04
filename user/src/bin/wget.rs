@@ -1,15 +1,15 @@
 #![no_std]
 #![no_main]
 
-use userland::{O_CREAT, O_TRUNC, O_WRONLY, close, connect_tcp, entry, open, parse_ipv4, println, read, socket_tcp, write, write_all};
+use userland::{O_CREAT, O_TRUNC, O_WRONLY, close, connect_tcp, entry, open, println, read, resolve, socket_tcp, write, write_all};
 
 const MAX_HEADER: usize = 8192;
 
-/// `wget http://A.B.C.D[:PORT]/yol [DOSYA]`: HTTP/1.0 GET. Gövde DOSYA'ya (yoksa stdout'a) yazılır; özet satırı
-/// stderr yerine tanımlayıcı 2'ye gider. Ad çözümleme (DNS) henüz yok, adres IPv4 olmalı.
+/// `wget http://HOST[:PORT]/yol [DOSYA]`: HTTP/1.0 GET. Gövde DOSYA'ya (yoksa stdout'a) yazılır; özet satırı
+/// stderr yerine tanımlayıcı 2'ye gider. HOST bir IPv4 adresi ya da DNS adı olabilir.
 fn main(args: &[&str]) -> i32 {
     let Some(url) = args.get(1).and_then(|text| text.strip_prefix("http://")) else {
-        println!("kullanim: wget http://A.B.C.D[:PORT]/yol [DOSYA]");
+        println!("kullanim: wget http://HOST[:PORT]/yol [DOSYA]");
         return 2;
     };
     let (host_port, path) = match url.find('/') {
@@ -20,9 +20,16 @@ fn main(args: &[&str]) -> i32 {
         Some((host, port)) => (host, port.parse::<u16>().ok()),
         None => (host_port, Some(80)),
     };
-    let (Some(ip), Some(port)) = (parse_ipv4(host), port) else {
-        println!("wget: gecersiz adres: {} (yalnizca A.B.C.D)", host_port);
+    let Some(port) = port else {
+        println!("wget: gecersiz port: {}", host_port);
         return 2;
+    };
+    let ip = match resolve(host) {
+        Ok(ip) => ip,
+        Err(error) => {
+            println!("wget: {} cozumlenemedi ({})", host, error);
+            return 1;
+        }
     };
 
     let socket = socket_tcp();

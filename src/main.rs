@@ -7,6 +7,7 @@ mod blockdev;
 mod boot;
 mod cpu;
 mod devfs;
+mod dhcp;
 mod elf;
 mod ext2;
 mod fbcon;
@@ -95,6 +96,7 @@ pub extern "C" fn _start() -> ! {
     schedtest::run();
     usertest::run();
 
+    dhcp::wait_until_done();
     println!("kabuk baslatiliyor");
     let shell = process::spawn("/bin/sh", &["sh"]).expect("kabuk baslatilamadi");
     let (_, code) = scheduler::wait(Some(shell)).expect("kabuk beklenemedi");

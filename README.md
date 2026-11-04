@@ -17,7 +17,8 @@ Kabukta arka plan işleri var: `sleep 10 &`, `jobs`, `fg`.
 `fork` copy-on-write (sayfalar paylaşılır, ilk yazmada kopyalanır).
 Ağ var: virtio-net, ARP/IPv4/ICMP/UDP (`ping`, UDP soketleri; QEMU kullanıcı modu ağı, guest 10.0.2.15): `ifconfig`, `ping 10.0.2.2`, `udpecho`, `udpsend`.
 TCP de var (el sıkışma, pencere, yeniden gönderim, FIN/RST; `SOCK_STREAM` soketleri): `nc`, `wget http://IP[:PORT]/yol [DOSYA]`, `httpd PORT`, `sum`.
-Henüz yok: DHCP/DNS, kullanıcı sinyal işleyicileri, çok çekirdek.
+Adres, ağ geçidi ve DNS açılışta DHCP ile öğrenilir; `nslookup AD`, `wget`/`nc`/`ping` ad kabul eder (DNS sunucusu `/tmp/resolv.conf` ile değiştirilebilir).
+Henüz yok: kullanıcı sinyal işleyicileri, çok çekirdek.
 
 ## Çalıştırma
 
@@ -45,6 +46,7 @@ python3 -I tests/signal_test.py  # Ctrl-C ve sinyaller
 python3 -I tests/jobs_test.py    # arka plan işleri, /dev/null
 python3 -I tests/net_test.py     # ağ: ping, UDP (ana makine <-> guest)
 python3 -I tests/tcp_test.py     # TCP: wget/nc/httpd, pencere yönetimi, paket kaybı (`netdrop`)
+python3 -I tests/dhcp_test.py    # DHCP (farklı alt ağ) ve DNS (sahte sunucu), adla bağlanma
 ```
 
 ## Dizin yapısı

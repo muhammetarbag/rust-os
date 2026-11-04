@@ -47,6 +47,10 @@ pub trait Handle: Send + Sync {
     fn recv_from(&self, _buffer: &mut [u8]) -> Result<(usize, [u8; 4], u16), Errno> {
         Err(ENOTSOCK)
     }
+    /// `SO_RCVTIMEO`: bloklayan alma çağrıları bu kadar vuruştan sonra `EAGAIN` döner (0 = sınırsız).
+    fn set_recv_timeout(&self, _ticks: u64) -> Result<(), Errno> {
+        Err(ENOTSOCK)
+    }
     // TCP soketleri
     fn connect(&self, _ip: [u8; 4], _port: u16) -> Result<(), Errno> {
         Err(ENOTSOCK)

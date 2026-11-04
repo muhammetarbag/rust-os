@@ -445,7 +445,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_LISTEN => sysnet::sys_listen(a, b),
         SYS_ACCEPT | SYS_ACCEPT4 => sysnet::sys_accept(a, b, c),
         SYS_SHUTDOWN => sysnet::sys_shutdown(a, b),
-        SYS_SETSOCKOPT => 0, // SO_REUSEADDR gibi seçenekler yok sayılır
+        SYS_SETSOCKOPT => sysnet::sys_setsockopt(a, b, c, d, e), // SO_RCVTIMEO dışındakiler yok sayılır
         SYS_PING => sysnet::sys_ping(a, b),
         SYS_NETINFO => sysnet::sys_netinfo(a),
         SYS_NETDROP => sysnet::sys_netdrop(a, b),

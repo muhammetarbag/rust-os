@@ -16,7 +16,7 @@ macro_rules! ensure {
     };
 }
 
-const MAX_NAMES: usize = 32;
+const MAX_NAMES: usize = 64;
 
 fn list(path: &str, names: &mut [[u8; 32]; MAX_NAMES]) -> usize {
     let fd = open(path, O_RDONLY);

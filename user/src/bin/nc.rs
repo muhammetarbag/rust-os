@@ -1,15 +1,22 @@
 #![no_std]
 #![no_main]
 
-use userland::{close, entry, fork, kill, println, parse_ipv4, read, shutdown, socket_tcp, connect_tcp, waitpid, write_all, exit};
+use userland::{close, connect_tcp, entry, exit, fork, kill, println, read, resolve, shutdown, socket_tcp, waitpid, write_all};
 
-/// `nc A.B.C.D PORT`: TCP ile bağlanır; stdin'i sokete, soketten gelenleri stdout'a aktarır. Okuma ve yazma aynı anda
+/// `nc HOST PORT` (HOST: IPv4 ya da DNS adı): TCP ile bağlanır; stdin'i sokete, soketten gelenleri stdout'a aktarır. Okuma ve yazma aynı anda
 /// gerektiğinden (poll yok) iki süreç kullanılır: çocuk stdin -> soket, ebeveyn soket -> stdout.
 /// stdin biterse yazma yönü kapatılır (FIN) ve karşı tarafın kapatmasını beklemeye devam edilir.
 fn main(args: &[&str]) -> i32 {
-    let (Some(ip), Some(port)) = (args.get(1).and_then(|text| parse_ipv4(text)), args.get(2).and_then(|text| text.parse::<u16>().ok())) else {
-        println!("kullanim: nc A.B.C.D PORT");
+    let (Some(host), Some(port)) = (args.get(1), args.get(2).and_then(|text| text.parse::<u16>().ok())) else {
+        println!("kullanim: nc HOST PORT");
         return 2;
+    };
+    let ip = match resolve(host) {
+        Ok(ip) => ip,
+        Err(error) => {
+            println!("nc: {} cozumlenemedi ({})", host, error);
+            return 1;
+        }
     };
     let fd = socket_tcp();
     if fd < 0 {

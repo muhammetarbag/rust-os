@@ -41,6 +41,7 @@ pub const EIO: i64 = -5;
 pub const EFBIG: i64 = -27;
 pub const EBADF: i64 = -9;
 pub const ECHILD: i64 = -10;
+pub const EAGAIN: i64 = -11;
 pub const ENOMEM: i64 = -12;
 pub const EFAULT: i64 = -14;
 pub const EEXIST: i64 = -17;

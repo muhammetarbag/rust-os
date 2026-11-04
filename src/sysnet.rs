@@ -138,15 +138,44 @@ pub fn sys_ping(ip: u64, sequence: u64) -> i64 {
     result(net::ping((ip as u32).to_le_bytes(), sequence as u16).map(|ticks| ticks as i64))
 }
 
-/// `netinfo(tampon)`: 16 bayt yazar: MAC (6), kendi IP (4), ağ geçidi (4), 2 bayt dolgu.
+/// `netinfo(tampon)`: 28 bayt yazar: MAC (6), IP (4), ağ geçidi (4), DHCP bayrağı (1), dolgu (1), DNS (4),
+/// ağ maskesi (4), DHCP kira süresi (u32, saniye).
 pub fn sys_netinfo(buffer: u64) -> i64 {
     result((|| {
-        let (mac, ip, gateway) = net::info().ok_or(ENODEV)?;
-        let mut data = [0u8; 16];
+        let (mac, config) = net::info().ok_or(ENODEV)?;
+        let mut data = [0u8; 28];
         data[..6].copy_from_slice(&mac);
-        data[6..10].copy_from_slice(&ip);
-        data[10..14].copy_from_slice(&gateway);
+        data[6..10].copy_from_slice(&config.ip);
+        data[10..14].copy_from_slice(&config.gateway);
+        data[14] = config.dhcp as u8;
+        data[16..20].copy_from_slice(&config.dns);
+        data[20..24].copy_from_slice(&config.netmask);
+        data[24..28].copy_from_slice(&config.lease.to_le_bytes());
         process::copy_to_user(buffer, &data).ok_or(EFAULT)?;
+        Ok(0)
+    })())
+}
+
+const SOL_SOCKET: u64 = 1;
+const SO_RCVTIMEO: u64 = 20;
+
+/// `setsockopt`: yalnızca `SO_RCVTIMEO` (struct timeval) işlenir; diğer seçenekler yok sayılır.
+pub fn sys_setsockopt(fd: u64, level: u64, option: u64, value: u64, length: u64) -> i64 {
+    result((|| {
+        let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+        if level == SOL_SOCKET && option == SO_RCVTIMEO {
+            if length < 16 {
+                return Err(EINVAL);
+            }
+            let bytes = process::copy_from_user(value, 16).ok_or(EFAULT)?;
+            let seconds = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            let micros = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            let mut ticks = seconds.saturating_mul(100).saturating_add(micros / 10_000);
+            if ticks == 0 && micros > 0 {
+                ticks = 1;
+            }
+            handle.set_recv_timeout(ticks)?;
+        }
         Ok(0)
     })())
 }

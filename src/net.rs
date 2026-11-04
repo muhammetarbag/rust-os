@@ -5,18 +5,55 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use crate::files::Handle;
 use crate::sync::SpinLock;
-use crate::syscall::{EADDRINUSE, EHOSTUNREACH, EINTR, EINVAL, EMSGSIZE, ENOTSOCK, ETIMEDOUT};
+use crate::syscall::{EADDRINUSE, EAGAIN, EHOSTUNREACH, EINTR, EINVAL, EMSGSIZE, ENOTSOCK, ETIMEDOUT};
 use crate::vfs::Errno;
 use crate::waitqueue::WaitQueue;
-use crate::{pit, println, scheduler, tcp, virtio_net};
+use crate::{dhcp, pit, println, scheduler, tcp, virtio_net};
 
-pub const LOCAL_IP: [u8; 4] = [10, 0, 2, 15];
-pub const GATEWAY: [u8; 4] = [10, 0, 2, 2];
-const NETMASK: [u8; 4] = [255, 255, 255, 0];
+/// Ağ yapılandırması: açılışta DHCP ile öğrenilir; DHCP yanıtı gelmezse QEMU kullanıcı modu ağının sabit değerleri kalır.
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub ip: [u8; 4],
+    pub netmask: [u8; 4],
+    pub gateway: [u8; 4],
+    pub dns: [u8; 4],
+    pub dhcp: bool,
+    /// DHCP kira süresi (saniye); sabit yapılandırmada 0.
+    pub lease: u32,
+}
+
+pub const DEFAULT_CONFIG: Config = Config {
+    ip: [10, 0, 2, 15],
+    netmask: [255, 255, 255, 0],
+    gateway: [10, 0, 2, 2],
+    dns: [10, 0, 2, 3],
+    dhcp: false,
+    lease: 0,
+};
+
+static CONFIG: SpinLock<Config> = SpinLock::new(DEFAULT_CONFIG);
+
+pub fn config() -> Config {
+    *CONFIG.lock()
+}
+
+pub fn local_ip() -> [u8; 4] {
+    CONFIG.lock().ip
+}
+
+pub(crate) fn set_config(config: Config) {
+    *CONFIG.lock() = config;
+    ARP_CACHE.lock().clear(); // eski alt ağın girdileri geçersiz
+}
+
+/// DHCP başlarken adres 0.0.0.0 olur (gönderilen paketlerin kaynağı böyle çıkar).
+pub(crate) fn clear_ip() {
+    CONFIG.lock().ip = [0; 4];
+}
 const BROADCAST_MAC: [u8; 6] = [0xFF; 6];
 
 const ETHERTYPE_IPV4: u16 = 0x0800;
@@ -45,14 +82,15 @@ pub fn init() -> bool {
     };
     println!(
         "ag: virtio-net {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}, ip {}.{}.{}.{}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], LOCAL_IP[0], LOCAL_IP[1], LOCAL_IP[2], LOCAL_IP[3]
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], DEFAULT_CONFIG.ip[0], DEFAULT_CONFIG.ip[1], DEFAULT_CONFIG.ip[2], DEFAULT_CONFIG.ip[3]
     );
     scheduler::spawn(netd);
+    dhcp::start();
     true
 }
 
-pub fn info() -> Option<([u8; 6], [u8; 4], [u8; 4])> {
-    virtio_net::mac().map(|mac| (mac, LOCAL_IP, GATEWAY))
+pub fn info() -> Option<([u8; 6], Config)> {
+    virtio_net::mac().map(|mac| (mac, config()))
 }
 
 fn netd() {
@@ -107,11 +145,12 @@ pub(crate) fn checksum(data: &[u8]) -> u16 {
 }
 
 fn on_link(ip: [u8; 4]) -> bool {
-    (0..4).all(|index| ip[index] & NETMASK[index] == LOCAL_IP[index] & NETMASK[index])
+    let config = config();
+    (0..4).all(|index| ip[index] & config.netmask[index] == config.ip[index] & config.netmask[index])
 }
 
 fn next_hop(destination: [u8; 4]) -> [u8; 4] {
-    if on_link(destination) { destination } else { GATEWAY }
+    if on_link(destination) { destination } else { config().gateway }
 }
 
 fn learn(ip: [u8; 4], mac: [u8; 6]) {
@@ -151,7 +190,7 @@ fn send_arp(operation: u16, target_mac: [u8; 6], target_ip: [u8; 4]) {
     packet.extend_from_slice(&[6, 4]);
     packet.extend_from_slice(&operation.to_be_bytes());
     packet.extend_from_slice(&mac);
-    packet.extend_from_slice(&LOCAL_IP);
+    packet.extend_from_slice(&local_ip());
     packet.extend_from_slice(&target_mac);
     packet.extend_from_slice(&target_ip);
     let destination = if operation == 1 { BROADCAST_MAC } else { target_mac };
@@ -167,7 +206,7 @@ fn handle_arp(packet: &[u8]) {
     let sender_ip: [u8; 4] = packet[14..18].try_into().unwrap();
     let target_ip: [u8; 4] = packet[24..28].try_into().unwrap();
     learn(sender_ip, sender_mac);
-    if operation == 1 && target_ip == LOCAL_IP {
+    if operation == 1 && target_ip == local_ip() && target_ip != [0; 4] {
         send_arp(2, sender_mac, sender_ip);
     }
 }
@@ -206,7 +245,7 @@ pub(crate) fn send_ip(destination: [u8; 4], protocol: u8, payload: &[u8]) -> Res
     packet.extend_from_slice(&IP_IDENTIFICATION.fetch_add(1, Ordering::Relaxed).to_be_bytes());
     packet.extend_from_slice(&0x4000u16.to_be_bytes()); // bölme yok
     packet.extend_from_slice(&[64, protocol, 0, 0]);
-    packet.extend_from_slice(&LOCAL_IP);
+    packet.extend_from_slice(&local_ip());
     packet.extend_from_slice(&destination);
     let header_checksum = checksum(&packet[..20]);
     packet[10..12].copy_from_slice(&header_checksum.to_be_bytes());
@@ -228,7 +267,7 @@ fn handle_ipv4(packet: &[u8], source_mac: [u8; 6]) {
     }
     let source: [u8; 4] = packet[12..16].try_into().unwrap();
     let destination: [u8; 4] = packet[16..20].try_into().unwrap();
-    if destination != LOCAL_IP && destination != [255, 255, 255, 255] && destination[3] != 255 {
+    if destination != local_ip() && destination != [255, 255, 255, 255] && destination[3] != 255 {
         return;
     }
     // Çerçeveyi gönderen bir sonraki sekmedir: yanıtlarken ARP sorgusuna gerek kalmasın.
@@ -241,6 +280,18 @@ fn handle_ipv4(packet: &[u8], source_mac: [u8; 6]) {
         tcp::PROTOCOL_TCP => tcp::handle_segment(source, payload),
         _ => {}
     }
+}
+
+/// Çekirdek içi istemciler (DHCP) için ham UDP gönderimi.
+pub(crate) fn send_udp(destination: [u8; 4], source_port: u16, destination_port: u16, data: &[u8]) -> Result<(), Errno> {
+    let length = 8 + data.len();
+    let mut packet = Vec::with_capacity(length);
+    packet.extend_from_slice(&source_port.to_be_bytes());
+    packet.extend_from_slice(&destination_port.to_be_bytes());
+    packet.extend_from_slice(&(length as u16).to_be_bytes());
+    packet.extend_from_slice(&[0, 0]);
+    packet.extend_from_slice(data);
+    send_ip(destination, PROTOCOL_UDP, &packet)
 }
 
 // ---- ICMP ----
@@ -305,6 +356,8 @@ struct UdpInner {
     port: SpinLock<u16>,
     queue: SpinLock<VecDeque<Datagram>>,
     waiters: WaitQueue,
+    /// `SO_RCVTIMEO` (vuruş); 0 = sınırsız.
+    recv_timeout: AtomicU64,
 }
 
 fn handle_udp(source: [u8; 4], packet: &[u8]) {
@@ -315,6 +368,10 @@ fn handle_udp(source: [u8; 4], packet: &[u8]) {
     let destination_port = u16::from_be_bytes([packet[2], packet[3]]);
     let length = u16::from_be_bytes([packet[4], packet[5]]) as usize;
     if length < 8 || length > packet.len() {
+        return;
+    }
+    if destination_port == dhcp::CLIENT_PORT {
+        dhcp::handle_reply(&packet[8..length]);
         return;
     }
     let socket = SOCKETS.lock().iter().find(|socket| *socket.port.lock() == destination_port).cloned();
@@ -344,6 +401,7 @@ impl UdpSocket {
                 port: SpinLock::new(0),
                 queue: SpinLock::new(VecDeque::new()),
                 waiters: WaitQueue::new(),
+                recv_timeout: AtomicU64::new(0),
             }),
         }
     }
@@ -403,6 +461,11 @@ impl Handle for UdpSocket {
         self.do_bind(port)
     }
 
+    fn set_recv_timeout(&self, ticks: u64) -> Result<(), Errno> {
+        self.inner.recv_timeout.store(ticks, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn send_to(&self, ip: [u8; 4], port: u16, data: &[u8]) -> Result<usize, Errno> {
         if data.len() > MAX_UDP_PAYLOAD {
             return Err(EMSGSIZE);
@@ -423,10 +486,26 @@ impl Handle for UdpSocket {
 
     fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, [u8; 4], u16), Errno> {
         let mut received = None;
-        self.inner.waiters.wait_until(|| {
-            received = self.inner.queue.lock().pop_front();
-            received.is_some()
-        });
+        let timeout = self.inner.recv_timeout.load(Ordering::Relaxed);
+        if timeout == 0 {
+            self.inner.waiters.wait_until(|| {
+                received = self.inner.queue.lock().pop_front();
+                received.is_some()
+            });
+        } else {
+            // Zaman aşımlı bekleme: her vuruşta kuyruğa bakılır
+            let deadline = pit::ticks() + timeout;
+            loop {
+                received = self.inner.queue.lock().pop_front();
+                if received.is_some() || scheduler::has_pending_signal() {
+                    break;
+                }
+                if pit::ticks() >= deadline {
+                    return Err(EAGAIN);
+                }
+                scheduler::sleep(1);
+            }
+        }
         // Veri yoksa bekleme bir sinyalle bölünmüştür.
         let datagram = received.ok_or(EINTR)?;
         let count = buffer.len().min(datagram.data.len());

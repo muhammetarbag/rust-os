@@ -33,6 +33,7 @@ pub const SYS_ACCEPT: u64 = 43;
 pub const SYS_SHUTDOWN: u64 = 48;
 pub const SYS_BIND: u64 = 49;
 pub const SYS_LISTEN: u64 = 50;
+pub const SYS_SETSOCKOPT: u64 = 54;
 pub const SYS_GETCWD: u64 = 79;
 pub const SYS_CHDIR: u64 = 80;
 pub const SYS_MKDIR: u64 = 83;
@@ -266,13 +267,194 @@ pub fn netdrop(every: u64) -> Option<(u32, u32)> {
     Some((u32::from_le_bytes(data[..4].try_into().ok()?), u32::from_le_bytes(data[4..].try_into().ok()?)))
 }
 
-/// (MAC, kendi IP, ağ geçidi); ağ kartı yoksa `None`.
-pub fn netinfo() -> Option<([u8; 6], [u8; 4], [u8; 4])> {
-    let mut data = [0u8; 16];
+/// Ağ yapılandırması (`netinfo`): açılışta DHCP ile öğrenilir.
+pub struct NetInfo {
+    pub mac: [u8; 6],
+    pub ip: [u8; 4],
+    pub gateway: [u8; 4],
+    pub dns: [u8; 4],
+    pub netmask: [u8; 4],
+    pub dhcp: bool,
+    /// DHCP kira süresi (saniye).
+    pub lease: u32,
+}
+
+/// Ağ yapılandırması; ağ kartı yoksa `None`.
+pub fn netinfo() -> Option<NetInfo> {
+    let mut data = [0u8; 28];
     if syscall(SYS_NETINFO, data.as_mut_ptr() as u64, 0, 0) < 0 {
         return None;
     }
-    Some((data[..6].try_into().ok()?, data[6..10].try_into().ok()?, data[10..14].try_into().ok()?))
+    Some(NetInfo {
+        mac: data[..6].try_into().ok()?,
+        ip: data[6..10].try_into().ok()?,
+        gateway: data[10..14].try_into().ok()?,
+        dhcp: data[14] != 0,
+        dns: data[16..20].try_into().ok()?,
+        netmask: data[20..24].try_into().ok()?,
+        lease: u32::from_le_bytes(data[24..28].try_into().ok()?),
+    })
+}
+
+/// `SO_RCVTIMEO`: bloklayan alma çağrıları `ticks` vuruştan (10 ms) sonra -11 (EAGAIN) döner; 0 = sınırsız.
+pub fn set_recv_timeout(fd: u64, ticks: u64) -> i64 {
+    let mut timeval = [0u8; 16];
+    timeval[..8].copy_from_slice(&(ticks / 100).to_le_bytes());
+    timeval[8..].copy_from_slice(&((ticks % 100) * 10_000).to_le_bytes());
+    syscall6(SYS_SETSOCKOPT, fd, 1, 20, timeval.as_ptr() as u64, timeval.len() as u64, 0)
+}
+
+const DNS_PORT: u16 = 53;
+const RESOLV_CONF: &str = "/tmp/resolv.conf";
+
+/// "A.B.C.D" ya da "A.B.C.D:PORT".
+pub fn parse_server(text: &str) -> Option<([u8; 4], u16)> {
+    match text.split_once(':') {
+        Some((ip, port)) => Some((parse_ipv4(ip)?, port.parse().ok()?)),
+        None => Some((parse_ipv4(text)?, DNS_PORT)),
+    }
+}
+
+/// DNS sunucusu: `/tmp/resolv.conf` içinde "nameserver A.B.C.D[:PORT]" satırı varsa o (çalışma anında değiştirilebilir),
+/// yoksa DHCP'den öğrenilen.
+pub fn dns_server() -> Option<([u8; 4], u16)> {
+    let fd = open(RESOLV_CONF, O_RDONLY);
+    if fd >= 0 {
+        let mut buffer = [0u8; 256];
+        let count = read(fd as u64, &mut buffer);
+        close(fd as u64);
+        if count > 0 {
+            let text = core::str::from_utf8(&buffer[..count as usize]).unwrap_or("");
+            for line in text.lines() {
+                if let Some(server) = line.trim().strip_prefix("nameserver").and_then(|rest| parse_server(rest.trim())) {
+                    return Some(server);
+                }
+            }
+        }
+    }
+    let info = netinfo()?;
+    if info.dns == [0; 4] { None } else { Some((info.dns, DNS_PORT)) }
+}
+
+fn dns_skip_name(message: &[u8], mut position: usize) -> Option<usize> {
+    loop {
+        let length = *message.get(position)? as usize;
+        if length == 0 {
+            return Some(position + 1);
+        }
+        if length & 0xC0 == 0xC0 {
+            return Some(position + 2);
+        }
+        position += 1 + length;
+    }
+}
+
+/// DNS yanıtından ilk A kaydını çıkarır. `Err(-2)`: ad yok (NXDOMAIN ya da A kaydı yok).
+fn dns_parse(message: &[u8], id: u16) -> Result<[u8; 4], i64> {
+    if message.len() < 12 || u16::from_be_bytes([message[0], message[1]]) != id || message[2] & 0x80 == 0 {
+        return Err(-71); // bu sorguya ait bir yanıt değil
+    }
+    match message[3] & 0x0F {
+        0 => {}
+        3 => return Err(-2),
+        _ => return Err(-5),
+    }
+    let questions = u16::from_be_bytes([message[4], message[5]]);
+    let answers = u16::from_be_bytes([message[6], message[7]]);
+    let mut position = 12;
+    for _ in 0..questions {
+        position = dns_skip_name(message, position).ok_or(-71i64)? + 4;
+    }
+    for _ in 0..answers {
+        position = dns_skip_name(message, position).ok_or(-71i64)?;
+        let header = message.get(position..position + 10).ok_or(-71i64)?;
+        let kind = u16::from_be_bytes([header[0], header[1]]);
+        let class = u16::from_be_bytes([header[2], header[3]]);
+        let length = u16::from_be_bytes([header[8], header[9]]) as usize;
+        position += 10;
+        if kind == 1 && class == 1 && length == 4 {
+            let data = message.get(position..position + 4).ok_or(-71i64)?;
+            return Ok([data[0], data[1], data[2], data[3]]);
+        }
+        position += length;
+    }
+    Err(-2)
+}
+
+/// Belirtilen sunucudan `name` için A kaydı ister (UDP, 3 deneme x 2 sn). Hatalar: -2 ad yok, -110 sunucu yanıt vermedi.
+pub fn resolve_with(name: &str, server: ([u8; 4], u16)) -> Result<[u8; 4], i64> {
+    let mut query = [0u8; 300];
+    let id = (getpid() as u16).wrapping_mul(31).wrapping_add(0x4D49);
+    query[0..2].copy_from_slice(&id.to_be_bytes());
+    query[2] = 0x01; // recursion desired
+    query[5] = 1; // bir soru
+    let mut length = 12;
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.is_empty() || name.len() > 253 {
+        return Err(-22);
+    }
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(-22);
+        }
+        query[length] = label.len() as u8;
+        query[length + 1..length + 1 + label.len()].copy_from_slice(label.as_bytes());
+        length += 1 + label.len();
+    }
+    query[length] = 0;
+    query[length + 1..length + 3].copy_from_slice(&1u16.to_be_bytes()); // A
+    query[length + 3..length + 5].copy_from_slice(&1u16.to_be_bytes()); // IN
+    length += 5;
+
+    let fd = socket_udp();
+    if fd < 0 {
+        return Err(fd);
+    }
+    let fd = fd as u64;
+    set_recv_timeout(fd, 200);
+    let mut outcome = Err(-110);
+    'attempts: for _ in 0..3 {
+        if sendto_udp(fd, server.0, server.1, &query[..length]) < 0 {
+            outcome = Err(-113);
+            break;
+        }
+        // Eşleşmeyen/yanlış yanıtlar yutulur, bu denemenin süresi dolana kadar beklenir
+        loop {
+            let mut response = [0u8; 512];
+            let mut from = ([0u8; 4], 0u16);
+            let count = recvfrom_udp(fd, &mut response, &mut from);
+            if count == -11 {
+                continue 'attempts; // zaman aşımı: yeniden dene
+            }
+            if count < 0 {
+                outcome = Err(count);
+                break 'attempts;
+            }
+            match dns_parse(&response[..count as usize], id) {
+                Err(-71) => continue,
+                result => {
+                    outcome = result;
+                    break 'attempts;
+                }
+            }
+        }
+    }
+    close(fd);
+    outcome
+}
+
+/// Ad ya da IPv4 adresi → IPv4 adresi (ad için DNS sorgusu yapar). Hatalar için `resolve_with`'e bakın; -113: DNS sunucusu yok.
+pub fn resolve(name: &str) -> Result<[u8; 4], i64> {
+    if let Some(ip) = parse_ipv4(name) {
+        return Ok(ip);
+    }
+    // "1.2.3" gibi yalnızca rakam ve noktadan oluşanlar geçersiz IPv4'tür, ad değil (ana makinenin çözümleyicisi
+    // bunları "1.2.0.3" diye yorumlayabilir).
+    if name.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.') {
+        return Err(-22);
+    }
+    let server = dns_server().ok_or(-113i64)?;
+    resolve_with(name, server)
 }
 
 /// `path`'i NUL ile bitirip bir yığın tamponuna koyar ve işaretçiyle çağırır.

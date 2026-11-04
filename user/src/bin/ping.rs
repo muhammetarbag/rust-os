@@ -1,15 +1,19 @@
 #![no_std]
 #![no_main]
 
-use userland::{entry, parse_ipv4, ping, println, sleep};
+use userland::{entry, ping, println, resolve, sleep};
 
 const TIMEOUT: i64 = -110;
 const UNREACHABLE: i64 = -113;
 
-/// `ping IP [SAYI]`: ICMP yankı isteği gönderir. Süre 10 ms'lik zamanlayıcı vuruşlarıyla ölçülür.
+/// `ping HOST [SAYI]` (HOST: IPv4 ya da DNS adı): ICMP yankı isteği gönderir. Süre 10 ms'lik zamanlayıcı vuruşlarıyla ölçülür.
 fn main(args: &[&str]) -> i32 {
-    let Some(ip) = args.get(1).and_then(|text| parse_ipv4(text)) else {
-        println!("kullanim: ping A.B.C.D [sayi]");
+    let Some(host) = args.get(1) else {
+        println!("kullanim: ping HOST [sayi]");
+        return 2;
+    };
+    let Ok(ip) = resolve(host) else {
+        println!("kullanim: ping HOST [sayi] ('{}' IPv4 adresi degil, ad da cozumlenemedi)", host);
         return 2;
     };
     let count = args.get(2).and_then(|text| text.parse::<u16>().ok()).unwrap_or(4);
