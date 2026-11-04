@@ -1,25 +1,16 @@
 #![no_std]
 #![no_main]
 
+mod serial;
+mod sync;
+
 use core::arch::asm;
-
-const COM1: u16 = 0x3F8;
-
-fn serial_write_byte(byte: u8) {
-    unsafe {
-        asm!("out dx, al", in("dx") COM1, in("al") byte, options(nomem, nostack, preserves_flags));
-    }
-}
-
-fn serial_write_str(s: &str) {
-    for byte in s.bytes() {
-        serial_write_byte(byte);
-    }
-}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    serial_write_str("merhaba kernel\n");
+    serial::init();
+    println!("merhaba kernel");
+    println!("1 + 1 = {}, 255 = {:#x}", 1 + 1, 255);
     halt_loop()
 }
 
@@ -30,7 +21,8 @@ fn halt_loop() -> ! {
 }
 
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    serial_write_str("PANIC\n");
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    unsafe { serial::force_unlock() };
+    println!("PANIC: {}", info);
     halt_loop()
 }

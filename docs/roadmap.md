@@ -37,8 +37,8 @@ Makinede durum (2026-11-04): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64`
 
 ### M1: Boot ve seri çıktı (~1-2 hafta)
 - [x] `_start` giriş noktası, panic handler (M0'da en basit hâliyle yazıldı)
-- [ ] 16550 seri port sürücüsü (başlatma, "gönderici hazır" kontrolü), `println!` benzeri makro
-- Bitti ölçütü: Terminalde "merhaba kernel" yazısı çıkıyor; kasıtlı `panic!` mesaj ve konumu basıyor.
+- [x] 16550 seri port sürücüsü (başlatma, "gönderici hazır" kontrolü), `println!` benzeri makro
+- Bitti ölçütü: Terminalde "merhaba kernel" yazısı çıkıyor; kasıtlı `panic!` mesaj ve konumu basıyor. Sağlandı (2026-11-04), ayrıntı: `notes/m1-seri-port.md`.
 - Öğrenilen: Port I/O, `unsafe` sınırı, `core::fmt`, spinlock.
 
 ### M2: İstisnalar ve kesmeler (~2-3 hafta)
