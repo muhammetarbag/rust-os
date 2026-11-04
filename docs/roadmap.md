@@ -1,0 +1,106 @@
+# Rust OS: yol haritası
+
+Niyet: `intent/rust-os.md`. Hedef: x86_64, QEMU, Rust, Unix benzeri, sıfırdan.
+
+Süre tahminleri haftada ~5 saat varsayımıyla ve kabadır. M0-M5 için makul, M8-M9 için belirsizlik büyük. Yanlış çıkarsa tahmini düzeltiriz, planı değil.
+
+## Çalışma düzeni
+
+Her adımda aynı döngü:
+
+1. Kavramı kısa anlatırım (ne, neden, hangi donanım/CPU özelliği).
+2. Küçük bir görev veririm, kodu sen yazarsın.
+3. QEMU'da çalıştırır, çıktıya bakarız. Çalışmıyorsa GDB ile birlikte debug ederiz.
+4. Bitti ölçütü sağlanınca kutuyu işaretleriz ve sonraki adıma geçeriz.
+
+Takıldığında kodu ben yazabilirim, ama ancak sen istersen. Aksi halde ipucu veririm.
+
+## Başlangıç kararları (M0'da netleşecek)
+
+| Karar | Önerim | Neden |
+|---|---|---|
+| Bootloader | Limine | Long mode geçişini, bellek haritasını ve framebuffer'ı hazır verir; ilk haftalarda gerçek mod ve BIOS ile boğuşmazsın. Boot'un kendisini sonra istersen ayrı öğreniriz. |
+| Toolchain | Stable Rust + `x86_64-unknown-none` target'ı | `core` hazır gelir, nightly ve `build-std` gerekmeyebilir. Doğrulanmadı, M0'da denenecek. Olmazsa nightly'ye döneriz. |
+| İlk çıktı | Seri port (QEMU `-serial stdio`) | Ekran sürücüsü yazmadan log alırsın; debug için en rahat kanal. |
+| Çekirdek türü | Monolitik | Unix benzeri hedef ve öğrenme için en az dolambaçlı yol. |
+
+Makinede durum (2026-11-04 bakıldı): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64` 11.1.2, `gdb`, `xorriso` var. `x86_64-unknown-none` target'ı kurulu değil, nightly yok, Limine kurulu değil. Hiçbir şey kurulmadı.
+
+## Kilometre taşları
+
+### M0: Ortam ve iskelet (~1 hafta)
+- [ ] Target ve Limine kurulumu, `cargo build` ile kernel ELF'i çıkıyor
+- [ ] `make run` (ya da `cargo xtask run`) ile QEMU açılıyor
+- Bitti ölçütü: QEMU açılıyor ve Limine kernel'i yüklüyor (kernel henüz bir şey yapmıyor, takılı kalması normal).
+- Öğrenilen: `no_std`, `no_main`, linker script, ELF, boot protokolü.
+
+### M1: Boot ve seri çıktı (~1-2 hafta)
+- [ ] `_start` giriş noktası, panic handler
+- [ ] 16550 seri port sürücüsü, `println!` benzeri makro
+- Bitti ölçütü: Terminalde "merhaba kernel" yazısı çıkıyor; kasıtlı `panic!` mesaj ve konumu basıyor.
+- Öğrenilen: Port I/O, `unsafe` sınırı, `core::fmt`, spinlock.
+
+### M2: İstisnalar ve kesmeler (~2-3 hafta)
+- [ ] GDT, TSS, IDT
+- [ ] Breakpoint ve double fault handler (ayrı stack ile)
+- [ ] Zamanlayıcı kesmesi (PIT ya da LAPIC timer), klavye kesmesi
+- Bitti ölçütü: `int3` yakalanıp loglanıyor; kasıtlı page fault double fault'a düşmeden anlamlı hata veriyor; timer tick'leri sayılıyor.
+- Öğrenilen: Privilege seviyeleri, interrupt stack, APIC/PIC, EOI.
+
+### M3: Bellek yönetimi (~4-6 hafta, ilk büyük duvar)
+- [ ] Bootloader bellek haritasını okuma, fiziksel frame allocator
+- [ ] 4 seviyeli page table'ları anlama ve değiştirme (map/unmap)
+- [ ] Kernel heap, `GlobalAlloc`, `Box`/`Vec` kullanabilme
+- Bitti ölçütü: Kernel içinde `Vec` büyütülüp küçültülüyor, bellek sızıntısı olmadan binlerce kez tahsis/serbest bırakma testi geçiyor.
+- Öğrenilen: Sanal bellek, TLB, allocator tasarımı.
+
+### M4: Görevler ve zamanlayıcı (~3-4 hafta)
+- [ ] Kernel thread'leri, context switch (assembly)
+- [ ] Preemptive round-robin scheduler (timer kesmesiyle)
+- Bitti ölçütü: İki thread aynı anda ayrı satırlar basıyor ve birbirini bloklamıyor.
+- Öğrenilen: Register kaydetme, stack'ler, senkronizasyon ilkelleri.
+
+### M5: Kullanıcı alanı ve sistem çağrıları (~6-10 hafta)
+- [ ] Ring 3'e geçiş, kullanıcı için ayrı adres alanı
+- [ ] `syscall`/`sysret`, syscall tablosu
+- [ ] ELF yükleyici, `exit`, `write`, sonra `fork`/`exec`/`wait`
+- Bitti ölçütü: Kernel dışında, ayrı derlenmiş bir ELF programı yüklenip çalışıyor, `write` ile yazı basıp `exit` ile dönüyor; bozuk bir kullanıcı programı (null deref) kernel'i çökertmiyor, sadece kendisi öldürülüyor.
+- Öğrenilen: Koruma, syscall ABI, süreç yaşam döngüsü.
+
+### M6: Dosya sistemi (~4-6 hafta)
+- [ ] VFS soyutlaması
+- [ ] Önyükleme dosyaları için initrd (tar) ve bellek içi dosya sistemi
+- [ ] Blok aygıtı (virtio-blk) ve basit bir diskli dosya sistemi (ext2 salt okunur başlayıp yazmaya genişletilebilir)
+- Bitti ölçütü: Kullanıcı programı `open`/`read`/`write`/`close` ile dosyalara erişiyor; yazılan veri QEMU yeniden başlatılınca disk imajında duruyor.
+
+### M7: Terminal ve shell (~3-4 hafta)
+- [ ] Klavye sürücüsü, TTY ve satır düzenleme
+- [ ] Pipe, dosya tanımlayıcıları, `dup2`
+- [ ] Kendi yazdığın shell: komut çalıştırma, yönlendirme, pipe
+- Bitti ölçütü: Shell açılıyor; `ls | grep x > out.txt` benzeri bir komut çalışıyor (komutlar senin yazdığın basit programlar olabilir).
+
+### M8: libc portu ve dış programlar (~8-16 hafta, belirsiz)
+- [ ] Bir C kütüphanesi seçimi ve port: musl (küçük, temiz) ya da Rust tarafında relibc. Kararı M7 sonunda birlikte veririz.
+- [ ] Gereken syscall'lar: `mmap`/`brk`, `fstat`, `getcwd`, zaman, vb.
+- [ ] Statik derlenmiş bir C programı (önce "hello", sonra `busybox` benzeri) senin OS'unda çalışıyor
+- Bitti ölçütü: Ana makinede derlenmiş statik bir `busybox` (ya da benzeri) ikilisini disk imajına koyup shell'inden çalıştırabiliyorsun.
+- Not: "İndirip çalıştırmak" bu aşamada ancak statik ikililer için gerçekçi. Dinamik bağlama ayrı, daha geniş bir iş.
+
+### M9: Derleyici ve kendi programını derleme (~8-16 hafta, belirsiz)
+- [ ] Küçük bir derleyici (`tcc` ilk aday) senin OS'unda çalışıyor
+- [ ] Yeterli bellek yönetimi, dosya sistemi ve süreç desteği (M8'deki eksikler burada ortaya çıkar)
+- Bitti ölçütü: OS içinde bir C dosyası yazıp `tcc` ile derleyip çalıştırabiliyorsun.
+- Not: Rust derleyicisini OS içinde çalıştırmak bu planın dışında; çok daha ağır bir hedef.
+
+## Toplam beklenti
+
+Kabaca 40-70 hafta (haftada ~5 saatle). M5 ve M8 en çok sürpriz çıkaran yerler. Her taşın sonunda planı gerçek hıza göre güncelleriz.
+
+## Kaynaklar (hafızadan, adresler doğrulanmadı)
+
+- Philipp Oppermann, "Writing an OS in Rust" (blog_os): M1-M4 için en iyi eşlik. Not: kendi bootloader'ına dayanır, biz Limine kullanacağız, o yüzden uyarlama gerekir.
+- OSDev Wiki: donanım ayrıntıları için başvuru kaynağı.
+- xv6 (MIT): küçük bir Unix'in düzenini görmek için; M5-M7'de okumak çok işine yarar.
+- Redox OS ve relibc: Rust'ta Unix benzeri bir OS'un gerçek örneği, M8'de bakılır.
+
+Bu kaynakları kullanmadan önce güncel olup olmadıklarını kontrol edeceğiz.
