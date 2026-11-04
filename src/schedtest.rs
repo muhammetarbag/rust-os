@@ -44,18 +44,19 @@ fn wait_until(limit_ticks: u64, condition: impl Fn() -> bool) {
 /// Kesmeler açıkken açılış görevinden çalıştırılan scheduler testleri. Başarısızlık panic eder.
 pub fn run() {
     let heap_before = (heap::free_bytes(), heap::free_blocks());
+    let baseline = scheduler::live_tasks();
 
     // Hiçbiri kendiliğinden vazgeçmeyen iki görev: ikisi de ilerliyorsa zamanlayıcı kesintisi çalışıyor.
     scheduler::spawn(busy_a);
     scheduler::spawn(busy_b);
-    assert_eq!(scheduler::live_tasks(), 3);
+    assert_eq!(scheduler::live_tasks(), baseline + 2);
     wait_ticks(50);
     let (a, b) = (COUNT_A.load(Ordering::Relaxed), COUNT_B.load(Ordering::Relaxed));
     assert!(a > 0 && b > 0, "gorevlerden biri hic calismadi: a={} b={}", a, b);
     println!("[ok] scheduler: iki yoginlik dongusu birlikte ilerledi (a={}, b={}, preemption calisiyor)", a, b);
 
     STOP.store(true, Ordering::Relaxed);
-    wait_until(100, || scheduler::live_tasks() == 1);
+    wait_until(100, || scheduler::live_tasks() == baseline);
     println!("[ok] scheduler: gorevler bitince exit ile sonlandi");
 
     // Uyuyan görev: 3 kez 20 tick bekler; toplam süre ~60 tick olmalı.
@@ -67,7 +68,7 @@ pub fn run() {
     println!("[ok] scheduler: sleep 3x20 tick = {} tick surdu", elapsed);
 
     // Bitmiş görevlerin yığınları bir sonraki zamanlama turunda serbest kalır.
-    wait_until(100, || scheduler::live_tasks() == 1);
+    wait_until(100, || scheduler::live_tasks() == baseline);
     wait_ticks(5);
     assert_eq!((heap::free_bytes(), heap::free_blocks()), heap_before, "gorev yiginlari serbest kalmadi");
     println!("[ok] scheduler: olu gorevlerin yigini heap'e dondu");

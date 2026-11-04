@@ -1,4 +1,5 @@
 use core::arch::global_asm;
+use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::boxed::Box;
@@ -6,15 +7,17 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::sync::SpinLock;
+use crate::syscall::{self, SyscallFrame};
+use crate::vmm::AddressSpace;
 use crate::{cpu, pit};
 
 const STACK_SIZE: usize = 64 * 1024;
-const MAX_TASKS_BEFORE_REALLOC: usize = 16;
+const TASKS_RESERVED: usize = 32;
 const BOOT_TASK_ID: u64 = 0;
 
 // Kaydedilen yazmaçlar System V ABI'ye göre "callee-saved" olanlardır; diğerlerini
 // çağıran zaten kaydetmiştir. Yeni bir görevin ilk çalışması da bu çerçeveyi
-// "geri yüklüyormuş gibi" yapar ve `ret` ile `task_trampoline`'a düşer.
+// "geri yüklüyormuş gibi" yapar ve `ret` ile bir başlangıç koduna düşer.
 global_asm!(
     r#"
     .section .text
@@ -54,6 +57,10 @@ enum State {
     Running,
     Ready,
     Sleeping(u64),
+    /// `wait` içinde bir çocuğun bitmesini bekliyor.
+    Blocked,
+    /// Süreç bitti, çıkış kodu ebeveyn `wait` edene kadar saklanıyor.
+    Zombie(i32),
     Dead,
 }
 
@@ -61,7 +68,11 @@ struct Task {
     id: u64,
     state: State,
     rsp: u64,
-    _stack: Option<Box<[u8]>>,
+    kernel_stack_top: u64,
+    _kernel_stack: Option<Box<[u8]>>,
+    aspace: Option<AddressSpace>,
+    parent: Option<u64>,
+    idle: bool,
 }
 
 struct Scheduler {
@@ -78,6 +89,11 @@ static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler {
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum WaitError {
+    NoSuchChild,
+}
+
 impl Scheduler {
     fn index_of(&self, id: u64) -> usize {
         self.tasks.iter().position(|task| task.id == id).expect("gorev bulunamadi")
@@ -88,41 +104,95 @@ impl Scheduler {
         let current = self.current;
         self.tasks.retain(|task| task.state != State::Dead || task.id == current);
     }
+
+    fn add(&mut self, mut task: Task) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        task.id = id;
+        self.tasks.push(Box::new(task));
+        id
+    }
 }
 
-/// Şu an çalışan kod (açılış akışı) 0 numaralı görev olur. Yığını Limine'indir.
+fn alloc_stack() -> (Box<[u8]>, u64) {
+    let stack = vec![0u8; STACK_SIZE].into_boxed_slice();
+    let top = ((stack.as_ptr() as usize + STACK_SIZE) & !0xF) as u64;
+    (stack, top)
+}
+
+/// Şu an çalışan kod (açılış akışı) 0 numaralı görev olur; yığını Limine'indir.
+/// Her zaman çalıştırılabilir bir görev bulunması için bir de boşta (idle) görevi eklenir.
 pub fn init() {
-    let mut scheduler = SCHEDULER.lock();
-    scheduler.tasks.reserve(MAX_TASKS_BEFORE_REALLOC);
-    scheduler.tasks.push(Box::new(Task {
-        id: BOOT_TASK_ID,
-        state: State::Running,
-        rsp: 0,
-        _stack: None,
-    }));
-    drop(scheduler);
+    {
+        let mut scheduler = SCHEDULER.lock();
+        scheduler.tasks.reserve(TASKS_RESERVED);
+        scheduler.tasks.push(Box::new(Task {
+            id: BOOT_TASK_ID,
+            state: State::Running,
+            rsp: 0,
+            kernel_stack_top: 0,
+            _kernel_stack: None,
+            aspace: None,
+            parent: None,
+            idle: false,
+        }));
+    }
+    spawn_thread(idle_loop, true);
     ENABLED.store(true, Ordering::Release);
 }
 
+fn idle_loop() {
+    loop {
+        cpu::halt();
+    }
+}
+
 pub fn spawn(entry: fn()) -> u64 {
-    let stack = vec![0u8; STACK_SIZE].into_boxed_slice();
-    let top = (stack.as_ptr() as usize + STACK_SIZE) & !0xF;
+    spawn_thread(entry, false)
+}
+
+fn spawn_thread(entry: fn(), idle: bool) -> u64 {
+    let (stack, top) = alloc_stack();
     let rsp = top - 7 * 8;
-    // schedule/switch_context'in geri yükleyeceği sıra: r15, r14, r13, r12, rbx, rbp, dönüş adresi.
+    // switch_context'in geri yükleyeceği sıra: r15, r14, r13, r12, rbx, rbp, dönüş adresi.
     // r12 giriş fonksiyonunu taşır; trampoline onu `task_start`'a argüman olarak verir.
     let frame = [0, 0, 0, entry as usize as u64, 0, 0, task_trampoline as *const () as usize as u64];
     unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), rsp as *mut u64, frame.len()) };
 
-    let mut scheduler = SCHEDULER.lock();
-    let id = scheduler.next_id;
-    scheduler.next_id += 1;
-    scheduler.tasks.push(Box::new(Task {
-        id,
+    SCHEDULER.lock().add(Task {
+        id: 0,
         state: State::Ready,
-        rsp: rsp as u64,
-        _stack: Some(stack),
-    }));
-    id
+        rsp,
+        kernel_stack_top: top,
+        _kernel_stack: Some(stack),
+        aspace: None,
+        parent: None,
+        idle,
+    })
+}
+
+/// Ring 3'te `frame` bağlamıyla başlayacak bir süreç görevi oluşturur. Görev ilk
+/// çalıştırıldığında `syscall_exit_path` hazırlanan çerçeveyi geri yükleyip `sysretq` yapar.
+pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame) -> u64 {
+    let (stack, top) = alloc_stack();
+    let frame_address = top - size_of::<SyscallFrame>() as u64;
+    let rsp = frame_address - 7 * 8;
+    let switch_frame = [0, 0, 0, 0, 0, 0, syscall::syscall_exit_path as *const () as usize as u64];
+    unsafe {
+        core::ptr::write(frame_address as *mut SyscallFrame, frame);
+        core::ptr::copy_nonoverlapping(switch_frame.as_ptr(), rsp as *mut u64, switch_frame.len());
+    }
+
+    SCHEDULER.lock().add(Task {
+        id: 0,
+        state: State::Ready,
+        rsp,
+        kernel_stack_top: top,
+        _kernel_stack: Some(stack),
+        aspace: Some(aspace),
+        parent,
+        idle: false,
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -133,6 +203,7 @@ extern "C" fn task_start(entry: usize) -> ! {
     exit()
 }
 
+/// Çekirdek thread'inin sonu. Yığını sonraki zamanlama turunda serbest kalır.
 pub fn exit() -> ! {
     cpu::disable_interrupts();
     {
@@ -144,6 +215,86 @@ pub fn exit() -> ! {
     unreachable!("olu gorev tekrar calisti");
 }
 
+/// Kullanıcı sürecinin sonu: adres alanını serbest bırakır, çocuklarını sahipsiz bırakır,
+/// çıkış kodunu ebeveyn için saklar ve ebeveyni uyandırır.
+pub fn exit_process(code: i32) -> ! {
+    cpu::disable_interrupts();
+    {
+        let mut scheduler = SCHEDULER.lock();
+        let me = scheduler.current;
+        let index = scheduler.index_of(me);
+
+        // Kendi adres alanımızı yok etmeden önce kernel adres alanına geçmeliyiz.
+        let aspace = scheduler.tasks[index].aspace.take();
+        AddressSpace::kernel().activate();
+        if let Some(aspace) = aspace {
+            aspace.destroy();
+        }
+
+        for task in scheduler.tasks.iter_mut() {
+            if task.parent == Some(me) {
+                task.parent = None;
+                if matches!(task.state, State::Zombie(_)) {
+                    task.state = State::Dead;
+                }
+            }
+        }
+
+        match scheduler.tasks[index].parent {
+            Some(parent) => {
+                scheduler.tasks[index].state = State::Zombie(code);
+                let parent_index = scheduler.index_of(parent);
+                if scheduler.tasks[parent_index].state == State::Blocked {
+                    scheduler.tasks[parent_index].state = State::Ready;
+                }
+            }
+            None => scheduler.tasks[index].state = State::Dead,
+        }
+    }
+    schedule();
+    unreachable!("sonlanan surec tekrar calisti");
+}
+
+/// Bir çocuk sürecin bitmesini bekler. `target` verilmezse herhangi bir çocuk olur.
+/// Döndürdüğü (pid, çıkış kodu); çocuk bundan sonra serbest bırakılır.
+pub fn wait(target: Option<u64>) -> Result<(u64, i32), WaitError> {
+    let interrupts_were_enabled = cpu::interrupts_enabled();
+    cpu::disable_interrupts();
+    let result = loop {
+        {
+            let mut scheduler = SCHEDULER.lock();
+            let me = scheduler.current;
+            let mut has_child = false;
+            let mut finished = None;
+            for (index, task) in scheduler.tasks.iter().enumerate() {
+                if task.parent == Some(me) && target.is_none_or(|pid| pid == task.id) {
+                    has_child = true;
+                    if let State::Zombie(code) = task.state {
+                        finished = Some((index, code));
+                        break;
+                    }
+                }
+            }
+            if let Some((index, code)) = finished {
+                let pid = scheduler.tasks[index].id;
+                scheduler.tasks[index].state = State::Dead;
+                scheduler.tasks[index].parent = None;
+                break Ok((pid, code));
+            }
+            if !has_child {
+                break Err(WaitError::NoSuchChild);
+            }
+            let index = scheduler.index_of(me);
+            scheduler.tasks[index].state = State::Blocked;
+        }
+        schedule();
+    };
+    if interrupts_were_enabled {
+        cpu::enable_interrupts();
+    }
+    result
+}
+
 /// Zamanlayıcı kesmesinden çağrılır: süresi dolan göreve başkası geçer.
 pub fn on_tick() {
     if ENABLED.load(Ordering::Acquire) {
@@ -151,13 +302,12 @@ pub fn on_tick() {
     }
 }
 
-/// Mevcut görevi `ticks` zamanlayıcı vuruşu boyunca uyutur. Açılış görevi uyuyamaz.
+/// Mevcut görevi `ticks` zamanlayıcı vuruşu boyunca uyutur.
 pub fn sleep(ticks: u64) {
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::disable_interrupts();
     {
         let mut scheduler = SCHEDULER.lock();
-        assert!(scheduler.current != BOOT_TASK_ID, "acilis gorevi uyuyamaz");
         let index = scheduler.index_of(scheduler.current);
         scheduler.tasks[index].state = State::Sleeping(pit::ticks() + ticks);
     }
@@ -167,7 +317,26 @@ pub fn sleep(ticks: u64) {
     }
 }
 
-/// Ölü olmayan görev sayısı (açılış görevi dahil).
+pub fn current_id() -> u64 {
+    SCHEDULER.lock().current
+}
+
+pub fn current_aspace() -> Option<AddressSpace> {
+    let scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    scheduler.tasks[index].aspace
+}
+
+/// `exec` için: mevcut sürecin adres alanını değiştirir ve eskisini döndürür.
+/// Yeni adres alanı hemen aktifleşir; eskisi çağıran tarafından yok edilmelidir.
+pub fn replace_aspace(new: AddressSpace) -> Option<AddressSpace> {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    new.activate();
+    scheduler.tasks[index].aspace.replace(new)
+}
+
+/// Ölü olmayan görev sayısı (açılış ve boşta görevi dahil, zombiler dahil).
 pub fn live_tasks() -> usize {
     SCHEDULER.lock().tasks.iter().filter(|task| task.state != State::Dead).count()
 }
@@ -180,21 +349,26 @@ fn schedule() {
     let switch = {
         let mut scheduler = SCHEDULER.lock();
         scheduler.reap();
-        let count = scheduler.tasks.len();
-        let current_index = scheduler.index_of(scheduler.current);
-
-        let mut next_index = None;
-        for offset in 1..=count {
-            let index = (current_index + offset) % count;
-            let task = &mut scheduler.tasks[index];
+        for task in scheduler.tasks.iter_mut() {
             if let State::Sleeping(wake_at) = task.state {
                 if wake_at <= now {
                     task.state = State::Ready;
                 }
             }
-            if matches!(task.state, State::Ready | State::Running) {
-                next_index = Some(index);
-                break;
+        }
+
+        let count = scheduler.tasks.len();
+        let current_index = scheduler.index_of(scheduler.current);
+        let mut next_index = None;
+        // Önce boşta olmayan görevler; hiçbiri hazır değilse boşta görevi.
+        'search: for idle_pass in [false, true] {
+            for offset in 1..=count {
+                let index = (current_index + offset) % count;
+                let task = &scheduler.tasks[index];
+                if task.idle == idle_pass && matches!(task.state, State::Ready | State::Running) {
+                    next_index = Some(index);
+                    break 'search;
+                }
             }
         }
         let next_index = next_index.expect("calistirilabilir gorev yok");
@@ -208,6 +382,18 @@ fn schedule() {
             }
             scheduler.tasks[next_index].state = State::Running;
             scheduler.current = scheduler.tasks[next_index].id;
+
+            // Yeni görevin adres alanı ve ring 3'ten dönüş yığını. Kernel yarısı tüm
+            // adres alanlarında aynı olduğundan şu anki yığında çalışmaya devam edebiliriz.
+            let target = scheduler.tasks[next_index].aspace.unwrap_or_else(AddressSpace::kernel);
+            if !target.is_current() {
+                target.activate();
+            }
+            let stack_top = scheduler.tasks[next_index].kernel_stack_top;
+            if stack_top != 0 {
+                syscall::set_kernel_stack(stack_top);
+            }
+
             let old_rsp = &raw mut scheduler.tasks[current_index].rsp;
             let new_rsp = scheduler.tasks[next_index].rsp;
             Some((old_rsp, new_rsp))

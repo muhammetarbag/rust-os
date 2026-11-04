@@ -1,7 +1,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use limine::memory_map::Entry;
-use limine::request::{HhdmRequest, MemoryMapRequest, RequestsEndMarker, RequestsStartMarker, StackSizeRequest};
+use limine::request::{HhdmRequest, MemoryMapRequest, ModuleRequest, RequestsEndMarker, RequestsStartMarker, StackSizeRequest};
 use limine::BaseRevision;
 
 const KERNEL_STACK_SIZE: u64 = 256 * 1024;
@@ -27,6 +27,10 @@ static HHDM_REQUEST: HhdmRequest = HhdmRequest::new();
 static MEMORY_MAP_REQUEST: MemoryMapRequest = MemoryMapRequest::new();
 
 #[used]
+#[unsafe(link_section = ".limine_requests")]
+static MODULE_REQUEST: ModuleRequest = ModuleRequest::new();
+
+#[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END: RequestsEndMarker = RequestsEndMarker::new();
 
@@ -45,6 +49,13 @@ pub fn hhdm_offset() -> u64 {
 /// Fiziksel adresi, Limine'in kurduğu doğrudan eşlemede (HHDM) karşılık gelen sanal adrese çevirir.
 pub fn phys_to_virt(phys: u64) -> *mut u8 {
     (phys + hhdm_offset()) as *mut u8
+}
+
+/// Limine'in bellek içine yüklediği `initrd.tar` modülü (yoksa `None`).
+pub fn initrd() -> Option<&'static [u8]> {
+    let response = MODULE_REQUEST.get_response()?;
+    let file = response.modules().iter().find(|file| file.path().to_bytes().ends_with(b"initrd.tar"))?;
+    Some(unsafe { core::slice::from_raw_parts(file.addr(), file.size() as usize) })
 }
 
 pub fn memory_map() -> &'static [&'static Entry] {

@@ -1,11 +1,12 @@
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::boot;
 use crate::pmm;
 
 pub const PRESENT: u64 = 1;
 pub const WRITABLE: u64 = 1 << 1;
+pub const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
 pub const NO_EXECUTE: u64 = 1 << 63;
 
@@ -15,7 +16,11 @@ const HUGE_2M_MASK: u64 = 0x000f_ffff_ffe0_0000;
 const EFER: u32 = 0xC000_0080;
 const EFER_NXE: u64 = 1 << 11;
 
+const ENTRIES: usize = 512;
+const KERNEL_HALF_START: usize = 256;
+
 static NX_ENABLED: AtomicBool = AtomicBool::new(false);
+static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MapError {
@@ -38,12 +43,19 @@ fn read_cr3() -> u64 {
     value
 }
 
+fn write_cr3(value: u64) {
+    unsafe { asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags)) };
+}
+
 fn invalidate(virt: u64) {
     unsafe { asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags)) };
 }
 
+/// Açılıştaki (Limine'in kurduğu) sayfa tablosunu "kernel adres alanı" olarak kaydeder.
+/// Süreçlerin adres alanları bunun üst yarısını (kernel yarısı) paylaşır.
 pub fn init() {
     NX_ENABLED.store(read_msr(EFER) & EFER_NXE != 0, Ordering::Relaxed);
+    KERNEL_ROOT.store(read_cr3() & ADDRESS_MASK, Ordering::Relaxed);
 }
 
 pub fn nx_enabled() -> bool {
@@ -63,88 +75,240 @@ fn indices(virt: u64) -> [usize; 4] {
     ]
 }
 
-/// `virt` sayfasını `phys` çerçevesine eşler. Eksik ara tablolar PMM'den alınır.
-pub fn map(virt: u64, phys: u64, flags: u64) -> Result<(), MapError> {
-    if virt % pmm::FRAME_SIZE != 0 || phys % pmm::FRAME_SIZE != 0 {
-        return Err(MapError::Unaligned);
-    }
-    let flags = if nx_enabled() { flags } else { flags & !NO_EXECUTE };
-    let indices = indices(virt);
-    let mut current = read_cr3() & ADDRESS_MASK;
-
-    for &index in &indices[..3] {
-        let entry_ptr = unsafe { table(current).add(index) };
-        let mut entry = unsafe { entry_ptr.read() };
-        if entry & PRESENT == 0 {
-            let frame = pmm::alloc_frame().ok_or(MapError::OutOfMemory)?;
-            unsafe { core::ptr::write_bytes(table(frame), 0, 512) };
-            entry = frame | PRESENT | WRITABLE;
-            unsafe { entry_ptr.write(entry) };
-        } else if entry & HUGE != 0 {
-            return Err(MapError::HugePageInTheWay);
-        }
-        current = entry & ADDRESS_MASK;
-    }
-
-    let entry_ptr = unsafe { table(current).add(indices[3]) };
-    if unsafe { entry_ptr.read() } & PRESENT != 0 {
-        return Err(MapError::AlreadyMapped);
-    }
-    unsafe { entry_ptr.write(phys | flags | PRESENT) };
-    invalidate(virt);
-    Ok(())
+fn alloc_table() -> Result<u64, MapError> {
+    let frame = pmm::alloc_frame().ok_or(MapError::OutOfMemory)?;
+    unsafe { core::ptr::write_bytes(table(frame), 0, ENTRIES) };
+    Ok(frame)
 }
 
-/// Eşlemeyi kaldırır ve eşlenmiş çerçevenin fiziksel adresini döndürür.
-/// Ara tablolar serbest bırakılmaz.
-pub fn unmap(virt: u64) -> Result<u64, MapError> {
-    if virt % pmm::FRAME_SIZE != 0 {
-        return Err(MapError::Unaligned);
-    }
-    let indices = indices(virt);
-    let mut current = read_cr3() & ADDRESS_MASK;
+/// Bir sayfa tablosu hiyerarşisinin kökü (PML4). Kullanıcı adres alanlarında yalnızca alt yarı
+/// (0-255. girişler) sürece aittir; üst yarı kernel ile paylaşılır ve yok edilirken dokunulmaz.
+#[derive(Clone, Copy)]
+pub struct AddressSpace {
+    root: u64,
+}
 
-    for &index in &indices[..3] {
-        let entry = unsafe { table(current).add(index).read() };
+impl AddressSpace {
+    /// Açılış (kernel) adres alanı.
+    pub fn kernel() -> Self {
+        Self {
+            root: KERNEL_ROOT.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Boş kullanıcı yarısı ve kernel adres alanıyla paylaşılan üst yarıyla yeni bir adres alanı.
+    /// Not: Üst yarıda sonradan yeni bir PML4 girişi oluşturulursa mevcut adres alanlarına yansımaz;
+    /// bu yüzden kernel haritaları (heap vb.) süreçler oluşturulmadan önce kurulmalı.
+    pub fn new() -> Result<Self, MapError> {
+        let root = alloc_table()?;
+        let kernel = table(Self::kernel().root);
+        let new = table(root);
+        for index in KERNEL_HALF_START..ENTRIES {
+            unsafe { new.add(index).write(kernel.add(index).read()) };
+        }
+        Ok(Self { root })
+    }
+
+    pub fn activate(&self) {
+        write_cr3(self.root);
+    }
+
+    pub fn is_current(&self) -> bool {
+        read_cr3() & ADDRESS_MASK == self.root
+    }
+
+    /// `virt` sayfasını `phys` çerçevesine eşler. Eksik ara tablolar PMM'den alınır.
+    /// `USER` bayrağı verilirse ara tablolara da yayılır.
+    pub fn map(&self, virt: u64, phys: u64, flags: u64) -> Result<(), MapError> {
+        if virt % pmm::FRAME_SIZE != 0 || phys % pmm::FRAME_SIZE != 0 {
+            return Err(MapError::Unaligned);
+        }
+        let flags = if nx_enabled() { flags } else { flags & !NO_EXECUTE };
+        let table_flags = PRESENT | WRITABLE | (flags & USER);
+        let indices = indices(virt);
+        let mut current = self.root;
+
+        for &index in &indices[..3] {
+            let entry_ptr = unsafe { table(current).add(index) };
+            let mut entry = unsafe { entry_ptr.read() };
+            if entry & PRESENT == 0 {
+                entry = alloc_table()? | table_flags;
+                unsafe { entry_ptr.write(entry) };
+            } else if entry & HUGE != 0 {
+                return Err(MapError::HugePageInTheWay);
+            } else if entry & table_flags != table_flags {
+                entry |= table_flags;
+                unsafe { entry_ptr.write(entry) };
+            }
+            current = entry & ADDRESS_MASK;
+        }
+
+        let entry_ptr = unsafe { table(current).add(indices[3]) };
+        if unsafe { entry_ptr.read() } & PRESENT != 0 {
+            return Err(MapError::AlreadyMapped);
+        }
+        unsafe { entry_ptr.write(phys | flags | PRESENT) };
+        if self.is_current() {
+            invalidate(virt);
+        }
+        Ok(())
+    }
+
+    /// Eşlemeyi kaldırır ve eşlenmiş çerçevenin fiziksel adresini döndürür.
+    /// Ara tablolar serbest bırakılmaz.
+    pub fn unmap(&self, virt: u64) -> Result<u64, MapError> {
+        if virt % pmm::FRAME_SIZE != 0 {
+            return Err(MapError::Unaligned);
+        }
+        let indices = indices(virt);
+        let mut current = self.root;
+
+        for &index in &indices[..3] {
+            let entry = unsafe { table(current).add(index).read() };
+            if entry & PRESENT == 0 {
+                return Err(MapError::NotMapped);
+            }
+            if entry & HUGE != 0 {
+                return Err(MapError::HugePageInTheWay);
+            }
+            current = entry & ADDRESS_MASK;
+        }
+
+        let entry_ptr = unsafe { table(current).add(indices[3]) };
+        let entry = unsafe { entry_ptr.read() };
         if entry & PRESENT == 0 {
             return Err(MapError::NotMapped);
         }
-        if entry & HUGE != 0 {
-            return Err(MapError::HugePageInTheWay);
+        unsafe { entry_ptr.write(0) };
+        if self.is_current() {
+            invalidate(virt);
         }
-        current = entry & ADDRESS_MASK;
+        Ok(entry & ADDRESS_MASK)
     }
 
-    let entry_ptr = unsafe { table(current).add(indices[3]) };
-    let entry = unsafe { entry_ptr.read() };
-    if entry & PRESENT == 0 {
-        return Err(MapError::NotMapped);
+    /// Sanal adresi fiziksel adrese ve eşlemenin bayraklarına çevirir (1 GiB ve 2 MiB'lik
+    /// büyük sayfalar dahil). Bayraklar, yolun tamamının birleşimidir: yazılabilir ve
+    /// kullanıcı erişimi için her seviyenin izin vermesi gerekir.
+    pub fn lookup(&self, virt: u64) -> Option<(u64, u64)> {
+        let indices = indices(virt);
+        let mut current = self.root;
+        let mut allowed = WRITABLE | USER;
+
+        for (level, &index) in indices.iter().enumerate() {
+            let entry = unsafe { table(current).add(index).read() };
+            if entry & PRESENT == 0 {
+                return None;
+            }
+            allowed &= entry;
+            let flags = (entry & NO_EXECUTE) | allowed;
+            if level == 1 && entry & HUGE != 0 {
+                return Some(((entry & HUGE_1G_MASK) | (virt & 0x3FFF_FFFF), flags));
+            }
+            if level == 2 && entry & HUGE != 0 {
+                return Some(((entry & HUGE_2M_MASK) | (virt & 0x1F_FFFF), flags));
+            }
+            if level == 3 {
+                return Some(((entry & ADDRESS_MASK) | (virt & 0xFFF), flags));
+            }
+            current = entry & ADDRESS_MASK;
+        }
+        None
     }
-    unsafe { entry_ptr.write(0) };
-    invalidate(virt);
-    Ok(entry & ADDRESS_MASK)
+
+    pub fn translate(&self, virt: u64) -> Option<u64> {
+        self.lookup(virt).map(|(phys, _)| phys)
+    }
+
+    /// Kullanıcı yarısındaki tüm eşlenmiş sayfalar için `f(sanal, fiziksel, bayraklar)` çağırır.
+    fn for_each_user_page(&self, mut f: impl FnMut(u64, u64, u64)) {
+        for i0 in 0..KERNEL_HALF_START {
+            let e0 = unsafe { table(self.root).add(i0).read() };
+            if e0 & PRESENT == 0 {
+                continue;
+            }
+            for i1 in 0..ENTRIES {
+                let e1 = unsafe { table(e0 & ADDRESS_MASK).add(i1).read() };
+                if e1 & PRESENT == 0 || e1 & HUGE != 0 {
+                    continue;
+                }
+                for i2 in 0..ENTRIES {
+                    let e2 = unsafe { table(e1 & ADDRESS_MASK).add(i2).read() };
+                    if e2 & PRESENT == 0 || e2 & HUGE != 0 {
+                        continue;
+                    }
+                    for i3 in 0..ENTRIES {
+                        let e3 = unsafe { table(e2 & ADDRESS_MASK).add(i3).read() };
+                        if e3 & PRESENT != 0 {
+                            let virt = ((i0 as u64) << 39) | ((i1 as u64) << 30) | ((i2 as u64) << 21) | ((i3 as u64) << 12);
+                            f(virt, e3 & ADDRESS_MASK, e3 & !ADDRESS_MASK);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Kullanıcı yarısının derin kopyası (her sayfa yeni bir çerçeveye kopyalanır). `fork` için.
+    pub fn duplicate(&self) -> Result<Self, MapError> {
+        let copy = Self::new()?;
+        let mut result = Ok(());
+        self.for_each_user_page(|virt, phys, flags| {
+            if result.is_err() {
+                return;
+            }
+            let outcome = pmm::alloc_frame().ok_or(MapError::OutOfMemory).and_then(|frame| {
+                unsafe { core::ptr::copy_nonoverlapping(boot::phys_to_virt(phys), boot::phys_to_virt(frame), pmm::FRAME_SIZE as usize) };
+                copy.map(virt, frame, flags & !PRESENT)
+            });
+            result = outcome;
+        });
+        match result {
+            Ok(()) => Ok(copy),
+            Err(error) => {
+                copy.destroy();
+                Err(error)
+            }
+        }
+    }
+
+    /// Kullanıcı yarısındaki tüm sayfaları ve tabloları, sonra kökü serbest bırakır.
+    /// Bu adres alanı aktifken çağrılmamalıdır.
+    pub fn destroy(self) {
+        assert!(!self.is_current(), "aktif adres alani yok edilemez");
+        self.for_each_user_page(|_, phys, _| pmm::free_frame(phys));
+        for i0 in 0..KERNEL_HALF_START {
+            let e0 = unsafe { table(self.root).add(i0).read() };
+            if e0 & PRESENT == 0 {
+                continue;
+            }
+            for i1 in 0..ENTRIES {
+                let e1 = unsafe { table(e0 & ADDRESS_MASK).add(i1).read() };
+                if e1 & PRESENT == 0 || e1 & HUGE != 0 {
+                    continue;
+                }
+                for i2 in 0..ENTRIES {
+                    let e2 = unsafe { table(e1 & ADDRESS_MASK).add(i2).read() };
+                    if e2 & PRESENT != 0 && e2 & HUGE == 0 {
+                        pmm::free_frame(e2 & ADDRESS_MASK);
+                    }
+                }
+                pmm::free_frame(e1 & ADDRESS_MASK);
+            }
+            pmm::free_frame(e0 & ADDRESS_MASK);
+        }
+        pmm::free_frame(self.root);
+    }
 }
 
-/// Sanal adresi, 1 GiB ve 2 MiB'lik büyük sayfalar dahil, fiziksel adrese çevirir.
-pub fn translate(virt: u64) -> Option<u64> {
-    let indices = indices(virt);
-    let mut current = read_cr3() & ADDRESS_MASK;
+/// Kernel adres alanında (açılış sayfa tabloları) eşleme. Heap gibi kernel yarısı haritaları için.
+pub fn map(virt: u64, phys: u64, flags: u64) -> Result<(), MapError> {
+    AddressSpace::kernel().map(virt, phys, flags)
+}
 
-    for (level, &index) in indices.iter().enumerate() {
-        let entry = unsafe { table(current).add(index).read() };
-        if entry & PRESENT == 0 {
-            return None;
-        }
-        if level == 1 && entry & HUGE != 0 {
-            return Some((entry & HUGE_1G_MASK) | (virt & 0x3FFF_FFFF));
-        }
-        if level == 2 && entry & HUGE != 0 {
-            return Some((entry & HUGE_2M_MASK) | (virt & 0x1F_FFFF));
-        }
-        if level == 3 {
-            return Some((entry & ADDRESS_MASK) | (virt & 0xFFF));
-        }
-        current = entry & ADDRESS_MASK;
-    }
-    None
+pub fn unmap(virt: u64) -> Result<u64, MapError> {
+    AddressSpace::kernel().unmap(virt)
+}
+
+pub fn translate(virt: u64) -> Option<u64> {
+    AddressSpace::kernel().translate(virt)
 }

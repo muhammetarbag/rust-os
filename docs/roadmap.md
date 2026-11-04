@@ -62,10 +62,10 @@ Makinede durum (2026-11-04): `rustc`/`cargo` 1.99.1 stable, `qemu-system-x86_64`
 - Öğrenilen: Register kaydetme, stack'ler, senkronizasyon ilkelleri.
 
 ### M5: Kullanıcı alanı ve sistem çağrıları (~6-10 hafta)
-- [ ] Ring 3'e geçiş, kullanıcı için ayrı adres alanı
-- [ ] `syscall`/`sysret`, syscall tablosu
-- [ ] ELF yükleyici, `exit`, `write`, sonra `fork`/`exec`/`wait`
-- Bitti ölçütü: Kernel dışında, ayrı derlenmiş bir ELF programı yüklenip çalışıyor, `write` ile yazı basıp `exit` ile dönüyor; bozuk bir kullanıcı programı (null deref) kernel'i çökertmiyor, sadece kendisi öldürülüyor.
+- [x] Ring 3'e geçiş, kullanıcı için ayrı adres alanı
+- [x] `syscall`/`sysret`, syscall tablosu
+- [x] ELF yükleyici, `exit`, `write`, sonra `fork`/`exec`/`wait`
+- Bitti ölçütü: Kernel dışında, ayrı derlenmiş bir ELF programı yüklenip çalışıyor, `write` ile yazı basıp `exit` ile dönüyor; bozuk bir kullanıcı programı (null deref) kernel'i çökertmiyor, sadece kendisi öldürülüyor. Sağlandı (2026-11-04), ayrıntı: `notes/m5-kullanici-alani.md`. Programlar `user/` altında, `run.sh` onları `initrd.tar` olarak Limine modülüne koyar (M6'daki initrd işinin ilk yarısı bu yüzden M5'te yapıldı).
 - Öğrenilen: Koruma, syscall ABI, süreç yaşam döngüsü.
 
 ### M6: Dosya sistemi (~4-6 hafta)

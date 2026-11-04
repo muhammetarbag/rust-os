@@ -2,7 +2,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
 use crate::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS};
-use crate::{cpu, pic, pit, port, println, scheduler};
+use crate::{cpu, pic, pit, port, println, process, scheduler};
 
 const VECTOR_COUNT: usize = 256;
 const STUB_COUNT: usize = 48; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
@@ -183,6 +183,11 @@ pub fn init() {
 
 #[unsafe(no_mangle)]
 extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
+    // Kullanıcı programının yaptığı hata kernel'i değil yalnızca o süreci sonlandırır.
+    if frame.vector < IRQ_BASE as u64 && frame.cs & 3 == 3 {
+        process::kill_on_fault(frame.vector, frame.rip, frame.error_code);
+    }
+
     match frame.vector {
         VECTOR_BREAKPOINT => {
             println!("BREAKPOINT rip={:#x}", frame.rip);

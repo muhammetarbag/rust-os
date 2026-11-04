@@ -1,0 +1,184 @@
+use core::arch::{asm, global_asm};
+
+use crate::{cpu, gdt, process, scheduler};
+
+const MSR_EFER: u32 = 0xC000_0080;
+const MSR_STAR: u32 = 0xC000_0081;
+const MSR_LSTAR: u32 = 0xC000_0082;
+const MSR_SFMASK: u32 = 0xC000_0084;
+const EFER_SCE: u64 = 1;
+const RFLAGS_IF: u64 = 1 << 9;
+const RFLAGS_TF: u64 = 1 << 8;
+const RFLAGS_DF: u64 = 1 << 10;
+
+pub const SYS_WRITE: u64 = 0;
+pub const SYS_EXIT: u64 = 1;
+pub const SYS_GETPID: u64 = 2;
+pub const SYS_FORK: u64 = 3;
+pub const SYS_EXEC: u64 = 4;
+pub const SYS_WAIT: u64 = 5;
+pub const SYS_SLEEP: u64 = 6;
+
+pub const ENOENT: i64 = -2;
+pub const EBADF: i64 = -9;
+pub const ECHILD: i64 = -10;
+pub const ENOMEM: i64 = -12;
+pub const EFAULT: i64 = -14;
+pub const EINVAL: i64 = -22;
+pub const ENOSYS: i64 = -38;
+
+// SYSCALL yığını değiştirmez: kullanıcı rsp'sini kaydedip görevin kernel yığınına geçeriz.
+// Tek çekirdek ve giriş boyunca kesmeler kapalı olduğundan bu iki statik yeterlidir.
+#[unsafe(no_mangle)]
+static mut SYSCALL_KERNEL_RSP: u64 = 0;
+#[unsafe(no_mangle)]
+static mut SYSCALL_USER_RSP: u64 = 0;
+
+// Yığındaki yazmaç düzeni `SyscallFrame` ile birebir eşleşmeli. `syscall_exit_path`
+// yeni oluşturulan süreçler ve fork çocuğu tarafından da kullanılır: kernel yığınına
+// hazırlanmış bir çerçeveyi geri yükleyip `sysretq` ile ring 3'e geçer.
+global_asm!(
+    r#"
+    .section .text
+    .global syscall_entry
+    syscall_entry:
+        mov [rip + SYSCALL_USER_RSP], rsp
+        mov rsp, [rip + SYSCALL_KERNEL_RSP]
+        push qword ptr [rip + SYSCALL_USER_RSP]
+        push r11
+        push rcx
+        push rax
+        push rbx
+        push rbp
+        push r12
+        push r13
+        push r14
+        push r15
+        push rdi
+        push rsi
+        push rdx
+        push r10
+        push r8
+        push r9
+        mov rdi, rsp
+        cld
+        call syscall_dispatch
+
+    .global syscall_exit_path
+    syscall_exit_path:
+        cli
+        pop r9
+        pop r8
+        pop r10
+        pop rdx
+        pop rsi
+        pop rdi
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop rbp
+        pop rbx
+        pop rax
+        pop rcx
+        pop r11
+        pop rsp
+        sysretq
+    "#
+);
+
+unsafe extern "C" {
+    fn syscall_entry();
+    pub fn syscall_exit_path();
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SyscallFrame {
+    pub r9: u64,
+    pub r8: u64,
+    pub r10: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub rax: u64,
+    pub rip: u64,
+    pub rflags: u64,
+    pub user_rsp: u64,
+}
+
+impl SyscallFrame {
+    /// Ring 3'te `rip` adresinden, `user_rsp` yığınıyla ve kesmeler açık başlayan temiz bir bağlam.
+    pub fn user_start(rip: u64, user_rsp: u64) -> Self {
+        Self {
+            r9: 0,
+            r8: 0,
+            r10: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            r15: 0,
+            r14: 0,
+            r13: 0,
+            r12: 0,
+            rbp: 0,
+            rbx: 0,
+            rax: 0,
+            rip,
+            rflags: RFLAGS_IF | 0x2,
+            user_rsp,
+        }
+    }
+}
+
+fn write_msr(msr: u32, value: u64) {
+    unsafe { asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack, preserves_flags)) };
+}
+
+fn read_msr(msr: u32) -> u64 {
+    let (low, high): (u32, u32);
+    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags)) };
+    ((high as u64) << 32) | low as u64
+}
+
+pub fn init() {
+    // SYSCALL: CS = STAR[47:32], SS = CS + 8. SYSRET (64 bit): CS = STAR[63:48] + 16, SS = STAR[63:48] + 8.
+    // GDT düzeni (kernel kod 0x08, kernel veri 0x10, kullanıcı veri 0x18, kullanıcı kod 0x20) buna göre.
+    let star = (0x10u64 << 48) | ((gdt::KERNEL_CS as u64) << 32);
+    write_msr(MSR_EFER, read_msr(MSR_EFER) | EFER_SCE);
+    write_msr(MSR_STAR, star);
+    write_msr(MSR_LSTAR, syscall_entry as *const () as usize as u64);
+    write_msr(MSR_SFMASK, RFLAGS_IF | RFLAGS_TF | RFLAGS_DF);
+}
+
+/// Bu göreve ring 3'ten dönüşlerde (kesme, istisna, syscall) kullanılacak kernel yığını.
+pub fn set_kernel_stack(top: u64) {
+    gdt::set_kernel_stack(top);
+    unsafe { (&raw mut SYSCALL_KERNEL_RSP).write(top) };
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn syscall_dispatch(frame: &mut SyscallFrame) {
+    // Giriş kesmeler kapalıyken yapılır; kernel yığınına geçtikten sonra güvenle açabiliriz.
+    cpu::enable_interrupts();
+    let result: i64 = match frame.rax {
+        SYS_WRITE => process::sys_write(frame.rdi, frame.rsi, frame.rdx),
+        SYS_EXIT => scheduler::exit_process(frame.rdi as i32),
+        SYS_GETPID => scheduler::current_id() as i64,
+        SYS_FORK => process::fork(frame),
+        SYS_EXEC => process::exec(frame, frame.rdi, frame.rsi),
+        SYS_WAIT => process::wait(frame.rdi),
+        SYS_SLEEP => {
+            scheduler::sleep(frame.rdi);
+            0
+        }
+        _ => ENOSYS,
+    };
+    frame.rax = result as u64;
+}

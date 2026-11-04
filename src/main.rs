@@ -5,18 +5,23 @@ extern crate alloc;
 
 mod boot;
 mod cpu;
+mod elf;
 mod gdt;
 mod heap;
 mod idt;
+mod initrd;
 mod memtest;
 mod pic;
 mod pit;
 mod pmm;
 mod port;
+mod process;
 mod schedtest;
 mod scheduler;
 mod serial;
 mod sync;
+mod syscall;
+mod usertest;
 mod vmm;
 
 use core::arch::asm;
@@ -29,6 +34,7 @@ pub extern "C" fn _start() -> ! {
     println!("merhaba kernel");
 
     gdt::init();
+    syscall::init();
     idt::init();
     pic::init();
     pit::init(TIMER_HZ);
@@ -58,6 +64,7 @@ pub extern "C" fn _start() -> ! {
     println!("zamanlayici calisiyor: {} tick = 1 saniye", pit::ticks());
 
     schedtest::run();
+    usertest::run();
 
     cpu::halt_loop()
 }

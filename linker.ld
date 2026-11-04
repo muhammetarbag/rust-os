@@ -32,6 +32,7 @@ SECTIONS
     } :data
 
     .data : {
+        *(.got .got.*)
         *(.data .data.*)
     } :data
 

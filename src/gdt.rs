@@ -55,6 +55,11 @@ fn tss_descriptor(base: u64, limit: u64) -> (u64, u64) {
     (low, high)
 }
 
+/// Ring 3'ten ring 0'a geçişte (kesme, istisna) CPU'nun kullanacağı yığının tepesi.
+pub fn set_kernel_stack(top: u64) {
+    unsafe { (&raw mut TSS.rsp).cast::<u64>().write_unaligned(top) };
+}
+
 pub fn init() {
     unsafe {
         let stack_top = (&raw const DOUBLE_FAULT_STACK as u64) + STACK_SIZE as u64;
