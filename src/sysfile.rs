@@ -33,6 +33,9 @@ fn encode_stat(stat: vfs::Stat) -> [u8; 144] {
     bytes[24..28].copy_from_slice(&mode.to_le_bytes()); // st_mode
     bytes[48..56].copy_from_slice(&stat.size.to_le_bytes()); // st_size
     bytes[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
+    for offset in [72, 88, 104] {
+        bytes[offset..offset + 8].copy_from_slice(&stat.mtime.to_le_bytes()); // st_atim, st_mtim, st_ctim (saniye)
+    }
     bytes[64..72].copy_from_slice(&stat.size.div_ceil(512).to_le_bytes()); // st_blocks
     bytes
 }
@@ -207,5 +210,78 @@ pub fn sys_readdir(fd: u64, index: u64, buffer: u64, length: u64) -> i64 {
             }
             None => Ok(0),
         }
+    })())
+}
+
+pub fn sys_rename(old_ptr: u64, new_ptr: u64) -> i64 {
+    result((|| {
+        let old = user_path(old_ptr)?;
+        let new = user_path(new_ptr)?;
+        vfs::rename(&old, &new)?;
+        Ok(0)
+    })())
+}
+
+pub fn sys_truncate(path_ptr: u64, size: u64) -> i64 {
+    result((|| {
+        let path = user_path(path_ptr)?;
+        vfs::set_size(&path, size)?;
+        Ok(0)
+    })())
+}
+
+pub fn sys_ftruncate(fd: u64, size: u64) -> i64 {
+    result((|| {
+        let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+        handle.set_size(size)?;
+        Ok(0)
+    })())
+}
+
+/// `fsync`/`fdatasync`: ext2 her değişikliği anında diske yazdığı için yapılacak bir şey yok; yalnızca tanımlayıcı denetlenir.
+pub fn sys_fsync(fd: u64) -> i64 {
+    match scheduler::current_fd(fd as usize) {
+        Some(_) => 0,
+        None => EBADF,
+    }
+}
+
+const AT_FDCWD: i64 = -100;
+const UTIME_NOW: u64 = 0x3FFF_FFFF;
+const UTIME_OMIT: u64 = 0x3FFF_FFFE;
+
+/// `utimensat(dirfd, yol, times[2], bayraklar)`: yalnızca değişiklik zamanı (times[1]) ayarlanır. `yol` boşsa `dirfd`
+/// bir açık dosyadır (futimens). `times` boşsa şimdiki zaman; `UTIME_NOW`/`UTIME_OMIT` desteklenir.
+pub fn sys_utimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, _flags: u64) -> i64 {
+    result((|| {
+        let mut seconds = Some(crate::time::now());
+        if times_ptr != 0 {
+            let bytes = process::copy_from_user(times_ptr, 32).ok_or(EFAULT)?;
+            let tv_sec = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+            let tv_nsec = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+            seconds = match tv_nsec {
+                UTIME_NOW => seconds,
+                UTIME_OMIT => None,
+                _ => Some(tv_sec),
+            };
+        }
+        if path_ptr == 0 {
+            let handle = scheduler::current_fd(dirfd as usize).ok_or(EBADF)?;
+            if let Some(seconds) = seconds {
+                handle.set_mtime(seconds)?;
+            }
+            return Ok(0);
+        }
+        if dirfd as i64 != AT_FDCWD {
+            return Err(EINVAL); // dizin tanımlayıcısına göreli yollar desteklenmiyor
+        }
+        let path = user_path(path_ptr)?;
+        match seconds {
+            Some(seconds) => vfs::set_mtime(&path, seconds)?,
+            None => {
+                vfs::stat(&path)?; // yalnızca varlık denetimi
+            }
+        }
+        Ok(0)
     })())
 }

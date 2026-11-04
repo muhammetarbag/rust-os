@@ -39,6 +39,7 @@ mod sysfile;
 mod sysnet;
 mod tarfs;
 mod tcp;
+mod time;
 mod tty;
 mod usertest;
 mod vfs;
@@ -85,6 +86,7 @@ pub extern "C" fn _start() -> ! {
         println!("disk: virtio-blk, {} MiB", blockdev::capacity_sectors().unwrap_or(0) * 512 / (1024 * 1024));
     }
 
+    time::init();
     vfs::init();
     scheduler::init();
     net::init();

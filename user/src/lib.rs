@@ -1,6 +1,7 @@
 #![no_std]
 
 use core::arch::asm;
+use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 
 // Numaralar Linux x86_64 ile aynıdır; 400 ve üstü bu OS'a özgüdür.
@@ -34,6 +35,12 @@ pub const SYS_SHUTDOWN: u64 = 48;
 pub const SYS_BIND: u64 = 49;
 pub const SYS_LISTEN: u64 = 50;
 pub const SYS_SETSOCKOPT: u64 = 54;
+pub const SYS_FSYNC: u64 = 74;
+pub const SYS_TRUNCATE: u64 = 76;
+pub const SYS_FTRUNCATE: u64 = 77;
+pub const SYS_RENAME: u64 = 82;
+pub const SYS_CLOCK_GETTIME: u64 = 228;
+pub const SYS_UTIMENSAT: u64 = 280;
 pub const SYS_GETCWD: u64 = 79;
 pub const SYS_CHDIR: u64 = 80;
 pub const SYS_MKDIR: u64 = 83;
@@ -42,6 +49,7 @@ pub const SYS_READDIR: u64 = 400;
 pub const SYS_SLEEP: u64 = 401;
 
 pub const ENOENT: i64 = -2;
+pub const EXDEV: i64 = -18;
 pub const EPIPE: i64 = -32;
 pub const ECONNRESET: i64 = -104;
 pub const ECONNREFUSED: i64 = -111;
@@ -525,6 +533,176 @@ pub fn unlink(path: &str) -> i64 {
 /// Dizin tanımlayıcısındaki `index`. girişin adını `buffer`'a yazar; uzunluğu döndürür (0 = bitti).
 pub fn readdir(fd: u64, index: u64, buffer: &mut [u8]) -> i64 {
     syscall4(SYS_READDIR, fd, index, buffer.as_mut_ptr() as u64, buffer.len() as u64)
+}
+
+/// Büyük, sıfırla başlayan statik tampon (.bss). Programlar tek iş parçacıklıdır; `get` her çağrıda aynı tamponu verir.
+/// Bellek ayırıcı olmadığından sort/tail/ed gibi araçlar bunu kullanır.
+pub struct StaticBuf<const N: usize>(UnsafeCell<[u8; N]>);
+
+unsafe impl<const N: usize> Sync for StaticBuf<N> {}
+
+impl<const N: usize> StaticBuf<N> {
+    pub const fn new() -> Self {
+        Self(UnsafeCell::new([0; N]))
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    pub fn get(&'static self) -> &'static mut [u8; N] {
+        unsafe { &mut *self.0.get() }
+    }
+}
+
+/// İki yolu NUL'layıp (yığın tamponlarında) `f(eski_ptr, yeni_ptr)` çağırır.
+fn with_two_cstr(first: &str, second: &str, f: impl FnOnce(u64, u64) -> i64) -> i64 {
+    if first.len() >= MAX_PATH || second.len() >= MAX_PATH {
+        return -36;
+    }
+    let mut a = [0u8; MAX_PATH];
+    let mut b = [0u8; MAX_PATH];
+    a[..first.len()].copy_from_slice(first.as_bytes());
+    b[..second.len()].copy_from_slice(second.as_bytes());
+    f(a.as_ptr() as u64, b.as_ptr() as u64)
+}
+
+/// Yeniden adlandırır/taşır (aynı dosya sistemi içinde; farklıysa `EXDEV` = -18).
+pub fn rename(old: &str, new: &str) -> i64 {
+    with_two_cstr(old, new, |a, b| syscall(SYS_RENAME, a, b, 0))
+}
+
+pub fn truncate(path: &str, size: u64) -> i64 {
+    with_cstr(path, |ptr| syscall(SYS_TRUNCATE, ptr, size, 0)).unwrap_or(-36)
+}
+
+pub fn ftruncate(fd: u64, size: u64) -> i64 {
+    syscall(SYS_FTRUNCATE, fd, size, 0)
+}
+
+pub fn fsync(fd: u64) -> i64 {
+    syscall(SYS_FSYNC, fd, 0, 0)
+}
+
+const AT_FDCWD: u64 = -100i64 as u64;
+const UTIME_OMIT: u64 = 0x3FFF_FFFE;
+
+/// Dosyanın değişiklik zamanını şimdiye ayarlar (`touch`).
+pub fn touch(path: &str) -> i64 {
+    with_cstr(path, |ptr| syscall4(SYS_UTIMENSAT, AT_FDCWD, ptr, 0, 0)).unwrap_or(-36)
+}
+
+/// Dosyanın değişiklik zamanını verilen Unix saniyesine ayarlar.
+pub fn set_mtime(path: &str, seconds: u64) -> i64 {
+    let mut times = [0u8; 32];
+    times[8..16].copy_from_slice(&UTIME_OMIT.to_le_bytes()); // erişim zamanı değişmez
+    times[16..24].copy_from_slice(&seconds.to_le_bytes());
+    with_cstr(path, |ptr| syscall4(SYS_UTIMENSAT, AT_FDCWD, ptr, times.as_ptr() as u64, 0)).unwrap_or(-36)
+}
+
+/// Şimdiki Unix zamanı (saniye); RTC'den kurulan duvar saati.
+pub fn time_now() -> u64 {
+    let mut timespec = [0u8; 16];
+    syscall(SYS_CLOCK_GETTIME, 0, timespec.as_mut_ptr() as u64, 0);
+    u64::from_le_bytes(timespec[..8].try_into().unwrap())
+}
+
+/// Unix saniyesinden (UTC) (yıl, ay, gün, saat, dakika, saniye).
+pub fn civil_from_unix(seconds: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (seconds / 86_400) as i64;
+    let rest = (seconds % 86_400) as u32;
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u32;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 } as u32;
+    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 };
+    (year, month, day, rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// `dizin` + "/" + `ad` yolunu `buffer`'a kurar.
+pub fn join_path<'a>(directory: &str, name: &str, buffer: &'a mut [u8; 256]) -> &'a str {
+    let mut used = 0;
+    let base = directory.trim_end_matches('/');
+    for part in [base, "/", name] {
+        let bytes = part.as_bytes();
+        if used + bytes.len() <= buffer.len() {
+            buffer[used..used + bytes.len()].copy_from_slice(bytes);
+            used += bytes.len();
+        }
+    }
+    core::str::from_utf8(&buffer[..used]).unwrap_or("/")
+}
+
+pub fn basename(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+}
+
+pub fn is_dir(path: &str) -> bool {
+    let mut info = Stat::default();
+    stat(path, &mut info) == 0 && info.is_dir()
+}
+
+/// `src` dosyasını `dst`'ye kopyalar (`dst` oluşturulur/kısaltılır). 0 ya da negatif hata kodu.
+pub fn copy_file(src: &str, dst: &str) -> i64 {
+    let input = open(src, O_RDONLY);
+    if input < 0 {
+        return input;
+    }
+    let output = open(dst, O_WRONLY | O_CREAT | O_TRUNC);
+    if output < 0 {
+        close(input as u64);
+        return output;
+    }
+    let mut buffer = [0u8; 4096];
+    let mut result = 0;
+    loop {
+        let count = read(input as u64, &mut buffer);
+        if count < 0 {
+            result = count;
+            break;
+        }
+        if count == 0 {
+            break;
+        }
+        let written = write_all(output as u64, &buffer[..count as usize]);
+        if written < 0 {
+            result = written;
+            break;
+        }
+    }
+    close(input as u64);
+    close(output as u64);
+    result
+}
+
+/// `fd`'yi dosya sonuna kadar `buffer`'a okur; sığmazsa kalanı atar. (okunan bayt, tamamı sığdı mı); okuma hatasında negatif.
+pub fn read_to_end(fd: u64, buffer: &mut [u8]) -> Result<(usize, bool), i64> {
+    let mut filled = 0;
+    let mut complete = true;
+    loop {
+        if filled == buffer.len() {
+            let mut scratch = [0u8; 512];
+            let count = read(fd, &mut scratch);
+            if count < 0 {
+                return Err(count);
+            }
+            if count == 0 {
+                break;
+            }
+            complete = false;
+            continue;
+        }
+        let count = read(fd, &mut buffer[filled..]);
+        if count < 0 {
+            return Err(count);
+        }
+        if count == 0 {
+            break;
+        }
+        filled += count as usize;
+    }
+    Ok((filled, complete))
 }
 
 pub fn exit(code: i32) -> ! {

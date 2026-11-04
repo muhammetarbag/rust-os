@@ -31,6 +31,14 @@ pub trait Handle: Send + Sync {
     fn getdents(&self, _max: usize) -> Result<Vec<u8>, Errno> {
         Err(ENOTDIR)
     }
+    /// `ftruncate`: yalnızca yazma için açılmış normal dosyalar.
+    fn set_size(&self, _size: u64) -> Result<(), Errno> {
+        Err(EINVAL)
+    }
+    /// `futimens`: açık dosyanın değişiklik zamanı.
+    fn set_mtime(&self, _seconds: u64) -> Result<(), Errno> {
+        Err(EINVAL)
+    }
     /// Terminal mi? (`isatty`, `ioctl` için)
     fn is_tty(&self) -> bool {
         false
@@ -139,7 +147,7 @@ impl Handle for Console {
     }
 
     fn stat(&self) -> Result<Stat, Errno> {
-        Ok(Stat { kind: Kind::Char, size: 0 })
+        Ok(Stat { kind: Kind::Char, size: 0, mtime: 0 })
     }
 
     fn is_tty(&self) -> bool {
@@ -212,6 +220,17 @@ impl Handle for FileHandle {
 
     fn stat(&self) -> Result<Stat, Errno> {
         self.resolved.fs.stat(self.resolved.inode)
+    }
+
+    fn set_size(&self, size: u64) -> Result<(), Errno> {
+        if !self.writable {
+            return Err(EBADF);
+        }
+        self.resolved.fs.set_size(self.resolved.inode, size)
+    }
+
+    fn set_mtime(&self, seconds: u64) -> Result<(), Errno> {
+        self.resolved.fs.set_mtime(self.resolved.inode, seconds)
     }
 
     fn readdir(&self, index: usize) -> Result<Option<String>, Errno> {

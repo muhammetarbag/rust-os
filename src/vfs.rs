@@ -8,7 +8,7 @@ use crate::ext2::Ext2;
 use crate::println;
 use crate::ramfs::RamFs;
 use crate::sync::SpinLock;
-use crate::syscall::{EEXIST, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS};
+use crate::syscall::{EBUSY, EEXIST, EINVAL, EISDIR, ENAMETOOLONG, ENOENT, ENOTDIR, EROFS, EXDEV};
 use crate::tarfs::TarFs;
 
 pub type Errno = i64;
@@ -30,6 +30,8 @@ pub enum Kind {
 pub struct Stat {
     pub kind: Kind,
     pub size: u64,
+    /// Son değişiklik zamanı (Unix saniyesi); zaman damgası tutmayan dosya sistemlerinde 0.
+    pub mtime: u64,
 }
 
 /// Her dosya sistemi türünün uygulaması gereken arayüz. İşlemler `i-node` numaralarıyla yapılır;
@@ -51,6 +53,18 @@ pub trait Filesystem: Send + Sync {
         Err(EROFS)
     }
     fn truncate(&self, _inode: InodeId) -> Result<(), Errno> {
+        Err(EROFS)
+    }
+    /// `ftruncate`: dosyayı `size` bayta kısaltır ya da (boşluklu) uzatır.
+    fn set_size(&self, _inode: InodeId, _size: u64) -> Result<(), Errno> {
+        Err(EROFS)
+    }
+    /// `utimensat`: değişiklik zamanını ayarlar.
+    fn set_mtime(&self, _inode: InodeId, _seconds: u64) -> Result<(), Errno> {
+        Err(EROFS)
+    }
+    /// Aynı dosya sistemi içinde yeniden adlandırma/taşıma; hedef varsa (uyumlu türdeyse) değiştirilir.
+    fn rename(&self, _old_dir: InodeId, _old_name: &str, _new_dir: InodeId, _new_name: &str) -> Result<(), Errno> {
         Err(EROFS)
     }
 }
@@ -207,6 +221,32 @@ pub fn mkdir(path: &str) -> Result<(), Errno> {
 pub fn unlink(path: &str) -> Result<(), Errno> {
     let (parent, name) = resolve_parent(path)?;
     parent.fs.unlink(parent.inode, &name)
+}
+
+/// Yeniden adlandırır/taşır. İki yol aynı dosya sisteminde olmalı (`EXDEV`); bağlama noktası taşınamaz (`EBUSY`).
+pub fn rename(old: &str, new: &str) -> Result<(), Errno> {
+    let (old_parent, old_name) = resolve_parent(old)?;
+    let (new_parent, new_name) = resolve_parent(new)?;
+    if !Arc::ptr_eq(&old_parent.fs, &new_parent.fs) {
+        return Err(EXDEV);
+    }
+    let existing = resolve(old)?;
+    if !Arc::ptr_eq(&existing.fs, &old_parent.fs) || existing.inode == old_parent.fs.root() {
+        return Err(EBUSY); // bağlama noktası ya da kök
+    }
+    old_parent.fs.rename(old_parent.inode, &old_name, new_parent.inode, &new_name)
+}
+
+/// Yoldaki dosyanın boyutunu ayarlar (`truncate`).
+pub fn set_size(path: &str, size: u64) -> Result<(), Errno> {
+    let resolved = resolve(path)?;
+    resolved.fs.set_size(resolved.inode, size)
+}
+
+/// Yoldaki dosyanın değişiklik zamanını ayarlar (`utimensat`).
+pub fn set_mtime(path: &str, seconds: u64) -> Result<(), Errno> {
+    let resolved = resolve(path)?;
+    resolved.fs.set_mtime(resolved.inode, seconds)
 }
 
 pub fn stat(path: &str) -> Result<Stat, Errno> {

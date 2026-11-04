@@ -15,6 +15,7 @@ Kalıcı disk de var: virtio-blk + ext2, `/data` altında; `target/disk.img` yen
 Sinyaller tam: `signal`/`sigaction` işleyicileri (musl ile çalışır), maske, `alarm`/`setitimer`, SIGSEGV işleyicisi, SIGPIPE/SIGCHLD.
 Ctrl-C çalışan komutu durdurur (ya da programın işleyicisini çağırır), Ctrl-Z durdurur.
 Kabukta iş denetimi var: `sleep 10 &`, `jobs`, `fg`, `bg`, Ctrl-Z.
+Araçlar: `cp mv touch truncate date ls -l head tail sort uniq tee more` ve satır düzenleyici `ed` (OS içinde C yazıp `tcc` ile derleyebilirsin). Dosya zaman damgaları gerçek saatle (RTC).
 `fork` copy-on-write (sayfalar paylaşılır, ilk yazmada kopyalanır).
 Ağ var: virtio-net, ARP/IPv4/ICMP/UDP (`ping`, UDP soketleri; QEMU kullanıcı modu ağı, guest 10.0.2.15): `ifconfig`, `ping 10.0.2.2`, `udpecho`, `udpsend`.
 TCP de var (el sıkışma, pencere, yeniden gönderim, FIN/RST; `SOCK_STREAM` soketleri): `nc`, `wget http://IP[:PORT]/yol [DOSYA]`, `httpd PORT`, `sum`.
@@ -50,6 +51,7 @@ python3 -I tests/tcp_test.py     # TCP: wget/nc/httpd, pencere yönetimi, paket 
 python3 -I tests/dhcp_test.py    # DHCP (farklı alt ağ) ve DNS (sahte sunucu), adla bağlanma
 python3 -I tests/sigh_test.py    # kullanıcı sinyal işleyicileri (musl c-sigdemo)
 python3 -I tests/jobctl_test.py  # Ctrl-Z, bg/fg, SIGSTOP/SIGCONT
+python3 -I tests/tools_test.py   # dosya araçları, rename/ftruncate, ed + tcc (diski sıfırlar, e2fsck)
 ```
 
 ## Dizin yapısı

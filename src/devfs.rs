@@ -25,8 +25,8 @@ impl Filesystem for DevFs {
 
     fn stat(&self, inode: InodeId) -> Result<Stat, Errno> {
         match inode {
-            ROOT => Ok(Stat { kind: Kind::Dir, size: DEVICES.len() as u64 }),
-            NULL | ZERO => Ok(Stat { kind: Kind::Char, size: 0 }),
+            ROOT => Ok(Stat { kind: Kind::Dir, size: DEVICES.len() as u64, mtime: 0 }),
+            NULL | ZERO => Ok(Stat { kind: Kind::Char, size: 0, mtime: 0 }),
             _ => Err(ENOENT),
         }
     }

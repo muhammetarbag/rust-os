@@ -33,6 +33,12 @@ const SYS_BIND: u64 = 49;
 const SYS_LISTEN: u64 = 50;
 const SYS_SETSOCKOPT: u64 = 54;
 const SYS_ACCEPT4: u64 = 288;
+const SYS_FSYNC: u64 = 74;
+const SYS_FDATASYNC: u64 = 75;
+const SYS_TRUNCATE: u64 = 76;
+const SYS_FTRUNCATE: u64 = 77;
+const SYS_RENAME: u64 = 82;
+const SYS_UTIMENSAT: u64 = 280;
 const SYS_FCNTL: u64 = 72;
 const SYS_ACCESS: u64 = 21;
 const SYS_MMAP: u64 = 9;
@@ -356,8 +362,9 @@ fn uptime() -> (u64, u64) {
     (ticks / TICKS_PER_SECOND, (ticks % TICKS_PER_SECOND) * (1_000_000_000 / TICKS_PER_SECOND))
 }
 
-fn sys_clock_gettime(_clock: u64, timespec: u64) -> Result<i64, Errno> {
-    let (seconds, nanoseconds) = uptime();
+fn sys_clock_gettime(clock: u64, timespec: u64) -> Result<i64, Errno> {
+    // CLOCK_REALTIME (0): RTC'den kurulan duvar saati; diğerleri (MONOTONIC...) açılıştan beri geçen süre.
+    let (seconds, nanoseconds) = if clock == 0 { crate::time::now_with_nanos() } else { uptime() };
     let mut data = [0u8; 16];
     data[..8].copy_from_slice(&seconds.to_le_bytes());
     data[8..].copy_from_slice(&nanoseconds.to_le_bytes());
@@ -369,7 +376,7 @@ fn sys_gettimeofday(timeval: u64) -> Result<i64, Errno> {
     if timeval == 0 {
         return Ok(0);
     }
-    let (seconds, nanoseconds) = uptime();
+    let (seconds, nanoseconds) = crate::time::now_with_nanos();
     let mut data = [0u8; 16];
     data[..8].copy_from_slice(&seconds.to_le_bytes());
     data[8..].copy_from_slice(&(nanoseconds / 1000).to_le_bytes());
@@ -482,7 +489,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_CLOCK_GETTIME => result(sys_clock_gettime(a, b)),
         SYS_GETTIMEOFDAY => result(sys_gettimeofday(a)),
         SYS_TIME => {
-            let (seconds, _) = uptime();
+            let seconds = crate::time::now();
             if a != 0 && process::copy_to_user(a, &seconds.to_le_bytes()).is_none() {
                 return EFAULT;
             }
@@ -498,6 +505,11 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_GETDENTS64 => result(sys_getdents64(a, b, c)),
         SYS_OPENAT => sysfile::sys_open(b, c),
         SYS_PIPE2 => sysfile::sys_pipe(a),
+        SYS_RENAME => sysfile::sys_rename(a, b),
+        SYS_TRUNCATE => sysfile::sys_truncate(a, b),
+        SYS_FTRUNCATE => sysfile::sys_ftruncate(a, b),
+        SYS_FSYNC | SYS_FDATASYNC => sysfile::sys_fsync(a),
+        SYS_UTIMENSAT => sysfile::sys_utimensat(a, b, c, d),
         SYS_LSTAT => sysfile::sys_stat(a, b),
         SYS_NEWFSTATAT => {
             if d & AT_EMPTY_PATH != 0 && process::copy_cstr_from_user(b).is_some_and(|path| path.is_empty()) {

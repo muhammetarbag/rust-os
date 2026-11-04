@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use crate::blockdev::{self, BlockError, SECTOR_SIZE};
 use crate::sync::SpinLock;
 use crate::syscall::{EEXIST, EFBIG, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY};
+use crate::time;
 use crate::vfs::{Errno, Filesystem, InodeId, Kind, Stat};
 
 const MAGIC: u16 = 0xEF53;
@@ -74,6 +75,15 @@ impl Inode {
     }
     fn set_size(&mut self, value: u32) {
         put32(&mut self.raw, 4, value);
+    }
+    fn mtime(&self) -> u32 {
+        le32(&self.raw, 16)
+    }
+    /// Erişim, değişiklik (inode) ve düzenleme zamanlarını aynı değere ayarlar.
+    fn set_times(&mut self, seconds: u32) {
+        put32(&mut self.raw, 8, seconds);
+        put32(&mut self.raw, 12, seconds);
+        put32(&mut self.raw, 16, seconds);
     }
     fn links(&self) -> u16 {
         le16(&self.raw, 26)
@@ -566,6 +576,174 @@ impl State {
         Ok(true)
     }
 
+    /// Mantıksal bloğun eşlemesini siler (doğrudan işaretçi ya da dolaylı tablodaki giriş); bloğun kendisini
+    /// serbest bırakmak çağıranın işi. Boşalan dolaylı tablolar bırakılır (e2fsck için geçerli).
+    fn clear_mapping(&mut self, inode: &mut Inode, logical: u32) -> Result<(), Errno> {
+        let per_block = (self.block_size / 4) as u32;
+        if logical < DIRECT_BLOCKS {
+            inode.set_block(logical as usize, 0);
+            return Ok(());
+        }
+        let logical = logical - DIRECT_BLOCKS;
+        let (slot, path): (usize, Vec<u32>) = if logical < per_block {
+            (INDIRECT_SLOT, vec![logical])
+        } else {
+            let logical = logical - per_block;
+            if logical >= per_block * per_block {
+                return Err(EFBIG);
+            }
+            (DOUBLE_INDIRECT_SLOT, vec![logical / per_block, logical % per_block])
+        };
+        let mut table = inode.block(slot);
+        for (depth, &index) in path.iter().enumerate() {
+            if table == 0 {
+                return Ok(());
+            }
+            let mut buffer = vec![0u8; self.block_size];
+            self.read_block(table, &mut buffer)?;
+            if depth + 1 == path.len() {
+                put32(&mut buffer, index as usize * 4, 0);
+                return self.write_block(table, &buffer);
+            }
+            table = le32(&buffer, index as usize * 4);
+        }
+        Ok(())
+    }
+
+    /// `ftruncate`: kısaltırken artan blokları serbest bırakır ve son bloğun kuyruğunu sıfırlar (sonradan
+    /// uzatılırsa eski veri görünmesin); uzatırken yalnızca boyut artar (boşluklu dosya, okununca sıfır).
+    fn set_size_data(&mut self, number: u32, size: u64) -> Result<(), Errno> {
+        let mut inode = self.read_inode(number)?;
+        if inode.is_dir() {
+            return Err(EISDIR);
+        }
+        if size > u32::MAX as u64 {
+            return Err(EFBIG);
+        }
+        let old_size = inode.size() as u64;
+        if size == 0 {
+            self.free_all_blocks(&mut inode)?;
+        } else if size < old_size {
+            let block_size = self.block_size as u64;
+            let keep_blocks = size.div_ceil(block_size) as u32;
+            let old_blocks = old_size.div_ceil(block_size) as u32;
+            for logical in keep_blocks..old_blocks {
+                let block = self.map_block(&mut inode, logical, false)?;
+                if block != 0 {
+                    self.free_block(block)?;
+                    inode.set_sectors(inode.sectors().saturating_sub(self.sectors_per_fs_block()));
+                    self.clear_mapping(&mut inode, logical)?;
+                }
+            }
+            let tail = (size % block_size) as usize;
+            if tail != 0 {
+                let block = self.map_block(&mut inode, keep_blocks - 1, false)?;
+                if block != 0 {
+                    let mut buffer = vec![0u8; self.block_size];
+                    self.read_block(block, &mut buffer)?;
+                    buffer[tail..].fill(0);
+                    self.write_block(block, &buffer)?;
+                }
+            }
+            inode.set_size(size as u32);
+        } else {
+            inode.set_size(size as u32);
+        }
+        inode.set_times(time::now() as u32);
+        self.write_inode(number, &inode)
+    }
+
+    /// `dir` dizininin altında `target` i-node'u var mı (".." zincirini köke kadar izleyerek)? Dizini kendi altına
+    /// taşımayı engellemek için: `target`, `start`'ın atası mı diye bakılır.
+    fn is_ancestor_or_same(&mut self, target: u32, start: u32) -> Result<bool, Errno> {
+        let mut current = start;
+        for _ in 0..4096 {
+            if current == target {
+                return Ok(true);
+            }
+            if current == ROOT_INODE {
+                return Ok(false);
+            }
+            let mut inode = self.read_inode(current)?;
+            match self.lookup_entry(&mut inode, "..")? {
+                Some(parent) if parent != current => current = parent,
+                _ => return Ok(false),
+            }
+        }
+        Err(EIO)
+    }
+
+    /// Dizin girişlerinde ".." kaydının i-node'unu `parent` yapar.
+    fn set_parent_entry(&mut self, dir: &mut Inode, parent: u32) -> Result<(), Errno> {
+        for logical in 0..self.dir_block_count(dir) {
+            let block = self.map_block(dir, logical, false)?;
+            if block == 0 {
+                continue;
+            }
+            let mut buffer = vec![0u8; self.block_size];
+            self.read_block(block, &mut buffer)?;
+            for (offset, inode, _, name_length) in self.entries(&buffer) {
+                if inode != 0 && &buffer[offset + 8..offset + 8 + name_length] == b".." {
+                    put32(&mut buffer, offset, parent);
+                    return self.write_block(block, &buffer);
+                }
+            }
+        }
+        Err(EIO)
+    }
+
+    fn rename_node(&mut self, old_dir: u32, old_name: &str, new_dir: u32, new_name: &str) -> Result<(), Errno> {
+        if new_name.is_empty() || new_name.contains('/') || new_name == "." || new_name == ".." || old_name == "." || old_name == ".." {
+            return Err(EINVAL);
+        }
+        if new_name.len() > MAX_NAME {
+            return Err(ENAMETOOLONG);
+        }
+        let mut old_dir_inode = self.read_inode(old_dir)?;
+        let moving = self.lookup_entry(&mut old_dir_inode, old_name)?.ok_or(ENOENT)?;
+        let mut moving_inode = self.read_inode(moving)?;
+        let directory = moving_inode.is_dir();
+        let mut new_dir_inode = self.read_inode(new_dir)?;
+        if !new_dir_inode.is_dir() {
+            return Err(ENOTDIR);
+        }
+        if directory && self.is_ancestor_or_same(moving, new_dir)? {
+            return Err(EINVAL); // dizini kendi altına taşıma
+        }
+        if let Some(existing) = self.lookup_entry(&mut new_dir_inode, new_name)? {
+            if existing == moving {
+                return Ok(());
+            }
+            let existing_inode = self.read_inode(existing)?;
+            if existing_inode.is_dir() != directory {
+                return Err(if directory { ENOTDIR } else { EISDIR });
+            }
+            self.remove_node(new_dir, new_name)?; // boş dizin ya da dosya: ebeveyn i-node'u diske yazılır
+            new_dir_inode = self.read_inode(new_dir)?;
+            old_dir_inode = self.read_inode(old_dir)?;
+        }
+        let same_dir = old_dir == new_dir;
+        if same_dir {
+            self.add_entry(&mut old_dir_inode, new_name, moving, directory)?;
+            self.remove_entry(&mut old_dir_inode, old_name)?;
+            old_dir_inode.set_times(time::now() as u32);
+            return self.write_inode(old_dir, &old_dir_inode);
+        }
+        self.add_entry(&mut new_dir_inode, new_name, moving, directory)?;
+        self.remove_entry(&mut old_dir_inode, old_name)?;
+        let now = time::now() as u32;
+        if directory {
+            new_dir_inode.set_links(new_dir_inode.links() + 1);
+            old_dir_inode.set_links(old_dir_inode.links().saturating_sub(1));
+            self.set_parent_entry(&mut moving_inode, new_dir)?;
+            self.write_inode(moving, &moving_inode)?;
+        }
+        new_dir_inode.set_times(now);
+        old_dir_inode.set_times(now);
+        self.write_inode(new_dir, &new_dir_inode)?;
+        self.write_inode(old_dir, &old_dir_inode)
+    }
+
     // ---- üst düzey işlemler ----
 
     fn create_node(&mut self, parent: u32, name: &str, kind: Kind) -> Result<u32, Errno> {
@@ -586,6 +764,7 @@ impl State {
         let directory = kind == Kind::Dir;
         let number = self.alloc_inode(directory)?;
         let mut inode = Inode::zeroed();
+        inode.set_times(time::now() as u32);
         if directory {
             inode.set_mode(S_IFDIR | 0o755);
             inode.set_links(2);
@@ -700,6 +879,9 @@ impl State {
         if written_end > inode.size() as u64 {
             inode.set_size(written_end.min(end) as u32);
         }
+        if done > 0 {
+            inode.set_times(time::now() as u32);
+        }
         self.write_inode(number, &inode)?;
         match failure {
             Some(error) if done == 0 => Err(error),
@@ -728,6 +910,7 @@ impl Filesystem for Ext2 {
         Ok(Stat {
             kind: if raw.is_dir() { Kind::Dir } else { Kind::File },
             size: raw.size() as u64,
+            mtime: raw.mtime() as u64,
         })
     }
 
@@ -785,6 +968,22 @@ impl Filesystem for Ext2 {
             return Err(EISDIR);
         }
         state.free_all_blocks(&mut raw)?;
+        raw.set_times(time::now() as u32);
         state.write_inode(inode as u32, &raw)
+    }
+
+    fn set_size(&self, inode: InodeId, size: u64) -> Result<(), Errno> {
+        self.state.lock().set_size_data(inode as u32, size)
+    }
+
+    fn set_mtime(&self, inode: InodeId, seconds: u64) -> Result<(), Errno> {
+        let state = self.state.lock();
+        let mut raw = state.read_inode(inode as u32)?;
+        raw.set_times(seconds.min(u32::MAX as u64) as u32);
+        state.write_inode(inode as u32, &raw)
+    }
+
+    fn rename(&self, old_dir: InodeId, old_name: &str, new_dir: InodeId, new_name: &str) -> Result<(), Errno> {
+        self.state.lock().rename_node(old_dir as u32, old_name, new_dir as u32, new_name)
     }
 }
