@@ -35,6 +35,7 @@ const SYS_KSTACK_TEST: u64 = 408;
 const SYS_NETIRQ: u64 = 409;
 /// Bu OS'a özgü: çekirdek sayısı, çalışan ek çekirdek ve nabız sayacı (SMP başlangıcı).
 const SYS_CPUINFO: u64 = 410;
+const SYS_TCPSTATS: u64 = 411;
 const SYS_SOCKET: u64 = 41;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
@@ -502,6 +503,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_DISKSTAT => sysfile::sys_diskstat(a, b),
         SYS_KSTACK_TEST => crate::kstack::overflow_test(a) as i64,
         SYS_NETIRQ => sysnet::sys_netirq(a),
+        SYS_TCPSTATS => sysnet::sys_tcpstats(a),
         SYS_CPUINFO => {
             let (total, online, heartbeat) = crate::smp::status();
             let mut data = [0u8; 24];

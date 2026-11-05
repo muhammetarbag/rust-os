@@ -47,7 +47,7 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 - Bitti ölçütü: `busybox ash` açılır; en az 15 applet (`sed`, `awk`, `find`, `xargs`, `tar`, `grep`, `sort`, `wc`, `cut`, `tr`, `diff` ...)
   kendi testlerini ana makinedeki çıktıyla karşılaştırarak geçer.
 
-## H4. Ağ cilası  <- SIRADA
+## H4. Ağ cilası  <- SÜRÜYOR (loopback ve Reno BİTTİ: `docs/notes/m24-ag-cilasi.md`; DHCP yenileme ve DNS önbelleği/CNAME kaldı)
 - TCP Reno (yavaş başlangıç, tıkanıklık sakınma, hızlı kurtarma); `netdrop` ile kayıplı hatta ölçülebilir iyileşme.
 - Loopback (`127.0.0.1`): aynı makinede `httpd` + `wget`; ana makineye bağımlılığı olmayan test.
 - DHCP kira yenileme; DNS önbellek, CNAME takibi.

@@ -33,6 +33,10 @@ const DEFAULT_PEER_MSS: usize = 536;
 const RECV_CAP: usize = 32 * 1024;
 const SEND_CAP: usize = 64 * 1024;
 const INITIAL_RTO: u64 = 100; // vuruş (1 sn)
+/// Başlangıç tıkanıklık penceresi (RFC 6928): 10 segment.
+const INITIAL_CWND_SEGMENTS: u32 = 10;
+/// Tıkanıklık penceresi üst sınırı (bayt).
+const MAX_CWND: u32 = 1 << 20;
 const MAX_RTO: u64 = 800; // 8 sn
 const MAX_RETRIES: u32 = 6;
 const TIME_WAIT_TICKS: u64 = 100;
@@ -53,6 +57,11 @@ static LOSS_EVERY: AtomicU32 = AtomicU32::new(0);
 static LOSS_STATE: AtomicU32 = AtomicU32::new(0x2545_F491);
 static RETRANSMITS: AtomicU32 = AtomicU32::new(0);
 static DROPPED: AtomicU32 = AtomicU32::new(0);
+/// Tıkanıklık denetimi sayaçları (`tcpstats`): hızlı yeniden gönderim, zaman aşımı, ulaşılan en büyük cwnd, son ssthresh.
+static FAST_RETRANSMITS: AtomicU32 = AtomicU32::new(0);
+static TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static PEAK_CWND: AtomicU32 = AtomicU32::new(0);
+static LAST_SSTHRESH: AtomicU32 = AtomicU32::new(0);
 
 /// `every` > 0 ise her `every`. TCP segmenti düşürülür (0: kapalı).
 pub fn set_loss(every: u32) {
@@ -61,6 +70,17 @@ pub fn set_loss(every: u32) {
 }
 
 /// (yeniden gönderim sayısı, düşürülen segment sayısı)
+/// (yeniden gönderim, hızlı yeniden gönderim, zaman aşımı, en büyük cwnd, son ssthresh)
+pub fn congestion_stats() -> [u32; 5] {
+    [
+        RETRANSMITS.load(Ordering::Relaxed),
+        FAST_RETRANSMITS.load(Ordering::Relaxed),
+        TIMEOUTS.load(Ordering::Relaxed),
+        PEAK_CWND.load(Ordering::Relaxed),
+        LAST_SSTHRESH.load(Ordering::Relaxed),
+    ]
+}
+
 pub fn stats() -> (u32, u32) {
     (RETRANSMITS.load(Ordering::Relaxed), DROPPED.load(Ordering::Relaxed))
 }
@@ -93,6 +113,9 @@ fn seq_le(a: u32, b: u32) -> bool {
 }
 fn seq_gt(a: u32, b: u32) -> bool {
     seq_lt(b, a)
+}
+fn seq_ge(a: u32, b: u32) -> bool {
+    !seq_lt(a, b)
 }
 
 fn new_iss() -> u32 {
@@ -139,7 +162,7 @@ fn build_segment(
         segment.extend_from_slice(&(MSS as u16).to_be_bytes());
     }
     segment.extend_from_slice(data);
-    let sum = tcp_checksum(net::local_ip(), remote_ip, &segment);
+    let sum = tcp_checksum(net::source_for(remote_ip), remote_ip, &segment);
     segment[16..18].copy_from_slice(&sum.to_be_bytes());
     segment
 }
@@ -217,6 +240,14 @@ struct Tcb {
     retries: u32,
     /// Art arda gelen yinelenen ACK sayısı (3 olunca hızlı yeniden gönderim).
     dup_acks: u32,
+    /// Reno tıkanıklık denetimi: pencere (bayt), yavaş başlangıç eşiği, hızlı kurtarma sürüyor mu ve `snd_max` anı
+    /// (kurtarma, bu sıra numarası onaylanınca biter; kurtarma sürerken yinelenen ACK'ler yeniden gönderim tetiklemez).
+    cwnd: u32,
+    ssthresh: u32,
+    in_recovery: bool,
+    recover: u32,
+    /// Sıfır pencere yoklaması zamanı geldi (zamanlayıcı kurar, `build_output` bir kez 1 baytlık yoklama yollar).
+    probe_due: bool,
     error: Option<Errno>,
     app_closed: bool,
     /// TIME_WAIT süresi ya da uygulama kapattıktan sonraki bekleme sınırı.
@@ -246,10 +277,43 @@ impl Tcb {
             deadline: None,
             retries: 0,
             dup_acks: 0,
+            cwnd: INITIAL_CWND_SEGMENTS * DEFAULT_PEER_MSS as u32,
+            ssthresh: u32::MAX,
+            in_recovery: false,
+            recover: iss,
+            probe_due: false,
             error: None,
             app_closed: false,
             close_deadline: None,
         }
+    }
+
+    /// Gönderilen segmentin boyutu (bayt).
+    fn mss(&self) -> u32 {
+        self.peer_mss.clamp(1, MSS) as u32
+    }
+
+    /// Uçuştaki (gönderilmiş ama onaylanmamış) bayt sayısı.
+    fn flight(&self) -> u32 {
+        self.snd_max.wrapping_sub(self.snd_una)
+    }
+
+    /// Kayıp algılandı: eşik uçuştaki verinin yarısına iner (en az 2 segment).
+    fn halve_threshold(&mut self) {
+        self.ssthresh = (self.flight() / 2).max(2 * self.mss());
+        LAST_SSTHRESH.store(self.ssthresh, Ordering::Relaxed);
+    }
+
+    /// Yeni veri onaylandı: yavaş başlangıçta her ACK'te bir segment, tıkanıklık sakınmada RTT başına yaklaşık bir segment büyür.
+    fn grow_window(&mut self, acked: u32) {
+        let mss = self.mss();
+        if self.cwnd < self.ssthresh {
+            self.cwnd = self.cwnd.saturating_add(acked.min(mss));
+        } else {
+            self.cwnd = self.cwnd.saturating_add((mss as u64 * mss as u64 / self.cwnd.max(1) as u64).max(1) as u32);
+        }
+        self.cwnd = self.cwnd.min(MAX_CWND);
+        PEAK_CWND.fetch_max(self.cwnd, Ordering::Relaxed);
     }
 
     /// Alım penceresi; küçük (< MSS) boşluklar bildirilmez (aptal pencere sendromunu önlemek için).
@@ -355,6 +419,7 @@ impl Tcb {
             self.snd_max = seg.ack;
             self.snd_wnd = seg.window;
             self.peer_mss = seg.mss.unwrap_or(DEFAULT_PEER_MSS).clamp(64, MSS);
+            self.cwnd = INITIAL_CWND_SEGMENTS * self.mss();
             self.state = State::Established;
             self.deadline = None;
             self.retries = 0;
@@ -377,15 +442,22 @@ impl Tcb {
         if seq_le(self.snd_una, seg.ack) {
             self.snd_wnd = seg.window;
         }
-        if duplicate {
+        if duplicate && !self.in_recovery {
             self.dup_acks += 1;
             if self.dup_acks == 3 {
-                // Hızlı yeniden gönderim: zaman aşımını beklemeden eksik parçadan başla (go-back-N)
+                // Hızlı yeniden gönderim: zaman aşımını beklemeden eksik parçadan başla (go-back-N).
+                // Kayıp olayı başına bir kez: kurtarma `recover` onaylanana dek sürer, o sırada gelen yinelenen
+                // ACK'ler (yeniden gönderilen kopyalara alıcının yanıtları) yeni bir yeniden gönderim tetiklemez.
+                self.halve_threshold();
+                self.cwnd = self.ssthresh;
+                self.in_recovery = true;
+                self.recover = self.snd_max;
                 self.dup_acks = 0;
                 self.snd_nxt = self.snd_una;
                 self.fin_sent = false;
                 self.deadline = None;
                 RETRANSMITS.fetch_add(1, Ordering::Relaxed);
+                FAST_RETRANSMITS.fetch_add(1, Ordering::Relaxed);
             }
         }
         if seq_lt(self.snd_una, seg.ack) {
@@ -396,6 +468,14 @@ impl Tcb {
             let data_acked = acked.min(self.send_buf.len());
             self.send_buf.drain(..data_acked);
             self.snd_una = seg.ack;
+            if self.in_recovery {
+                if seq_ge(seg.ack, self.recover) {
+                    self.in_recovery = false; // kayıp olayı bitti
+                    self.cwnd = self.ssthresh;
+                }
+            } else {
+                self.grow_window(data_acked as u32);
+            }
             if seq_lt(self.snd_nxt, self.snd_una) {
                 self.snd_nxt = self.snd_una;
             }
@@ -498,6 +578,14 @@ impl Tcb {
             self.snd_nxt = self.snd_una; // go-back-N
             self.fin_sent = false;
             self.dup_acks = 0;
+            self.probe_due = probing;
+            // Zaman aşımı: eşik yarıya, pencere tek segmente iner (yavaş başlangıç yeniden)
+            if !probing {
+                self.halve_threshold();
+                self.cwnd = self.mss();
+                self.in_recovery = false;
+                TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            }
             RETRANSMITS.fetch_add(1, Ordering::Relaxed);
             self.rto = (self.rto * 2).min(MAX_RTO);
             self.deadline = None; // build_output yeniden kurar
@@ -541,7 +629,23 @@ impl Conn {
     }
 
     /// Gönderilecek tüm segmentleri üretir (veri, FIN, SYN/SYN-ACK, saf ACK, RST) ve durumu ilerletir.
+    /// Yerel (loopback) bağlantılarda segmentler kilit ALTINDA hemen yerel kuyruğa konur ve boş liste döner: kilit
+    /// bırakıldıktan sonra gönderen iki bağlam birbirini geçerse segmentler sırasız teslim edilir (yinelenen ACK çığı).
+    /// Yerel kuyruğa koymak uyumaz, bu yüzden kilit altında yapılabilir.
     fn build_output(&self, t: &mut Tcb, now: u64) -> Vec<Vec<u8>> {
+        let out = self.build_output_inner(t, now);
+        if net::is_local(self.remote_ip) {
+            for segment in out {
+                if !lose() {
+                    let _ = net::send_ip(self.remote_ip, PROTOCOL_TCP, &segment);
+                }
+            }
+            return Vec::new();
+        }
+        out
+    }
+
+    fn build_output_inner(&self, t: &mut Tcb, now: u64) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         if t.reset_pending {
             t.reset_pending = false;
@@ -582,10 +686,19 @@ impl Conn {
                     if unsent == 0 {
                         break;
                     }
-                    let mut room = (t.snd_wnd as usize).saturating_sub(in_flight);
                     if t.snd_wnd == 0 && in_flight == 0 {
-                        room = 1; // sıfır pencere yoklaması
+                        // Sıfır pencere: yoklama yalnızca zamanlayıcı dolunca gider ve `snd_nxt`'yi İLERLETMEZ. Alıcı yoklama baytını
+                        // (pencere sıfır) atar; ilerletilseydi pencere açılınca veri onun ardından sürer, alıcı atılan baytı bekler,
+                        // sırasız veri ve yinelenen ACK'ler sahte hızlı yeniden gönderim üretirdi.
+                        if t.probe_due {
+                            t.probe_due = false;
+                            let byte = t.send_buf[sent_data];
+                            out.push(self.segment(t.snd_nxt, t.rcv_nxt, ACK, window, &[byte], false));
+                        }
+                        t.arm(now);
+                        break;
                     }
+                    let room = (t.snd_wnd.min(t.cwnd) as usize).saturating_sub(in_flight);
                     if room == 0 {
                         break;
                     }
@@ -760,6 +873,7 @@ fn accept_syn(listener: Arc<Listener>, source: [u8; 4], source_port: u16, seg: &
     tcb.rcv_nxt = seg.seq.wrapping_add(1);
     tcb.snd_wnd = seg.window;
     tcb.peer_mss = seg.mss.unwrap_or(DEFAULT_PEER_MSS).clamp(64, MSS);
+    tcb.cwnd = INITIAL_CWND_SEGMENTS * tcb.mss();
     let conn = Conn::new(listener.port, source, source_port, Some(listener), tcb);
     {
         let mut conns = CONNS.lock();
@@ -772,8 +886,8 @@ fn accept_syn(listener: Arc<Listener>, source: [u8; 4], source_port: u16, seg: &
 }
 
 /// IPv4 yükünden gelen bir TCP segmenti (`net::handle_ipv4` çağırır).
-pub fn handle_segment(source: [u8; 4], packet: &[u8]) {
-    if packet.len() < 20 || tcp_checksum(source, net::local_ip(), packet) != 0 {
+pub fn handle_segment(source: [u8; 4], destination: [u8; 4], packet: &[u8]) {
+    if packet.len() < 20 || tcp_checksum(source, destination, packet) != 0 {
         return;
     }
     if lose() {

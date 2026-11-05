@@ -200,6 +200,16 @@ pub fn sys_setsockopt(fd: u64, level: u64, option: u64, value: u64, length: u64)
 
 /// `netdrop(n, tampon)`: `n` != `u64::MAX` ise TCP segmentlerinin ortalama 1/n'ini (sözde rastgele) düşürmeye başlar (0 = kapat). `tampon` boş
 /// değilse 8 bayt yazar: yeniden gönderim sayısı (u32) ve düşürülen segment sayısı (u32).
+/// `tcpstats(tampon)`: 5 adet u32: yeniden gönderim, hızlı yeniden gönderim, zaman aşımı, en büyük cwnd, son ssthresh.
+pub fn sys_tcpstats(buffer: u64) -> i64 {
+    let values = crate::tcp::congestion_stats();
+    let mut data = [0u8; 20];
+    for (index, value) in values.iter().enumerate() {
+        data[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    if process::copy_to_user(buffer, &data).is_none() { EFAULT } else { 0 }
+}
+
 pub fn sys_netdrop(every: u64, buffer: u64) -> i64 {
     result((|| {
         if every != u64::MAX {

@@ -838,6 +838,15 @@ pub fn tcsetpgrp(pgid: u64) -> i64 {
     syscall(SYS_TCSETPGRP, pgid, 0, 0)
 }
 
+/// TCP tıkanıklık denetimi sayaçları: [yeniden gönderim, hızlı yeniden gönderim, zaman aşımı, en büyük cwnd, son ssthresh].
+pub fn tcpstats() -> Option<[u32; 5]> {
+    let mut data = [0u32; 5];
+    if syscall(411, data.as_mut_ptr() as u64, 0, 0) < 0 {
+        return None;
+    }
+    Some(data)
+}
+
 pub fn sleep(ticks: u64) {
     syscall(SYS_SLEEP, ticks, 0, 0);
 }

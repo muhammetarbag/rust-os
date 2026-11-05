@@ -45,6 +45,19 @@ pub fn local_ip() -> [u8; 4] {
     CONFIG.lock().ip
 }
 
+/// 127.0.0.0/8 ya da kendi adresimiz: paket ağa çıkmaz, yerel kuyruktan geri döner.
+pub fn is_local(ip: [u8; 4]) -> bool {
+    ip[0] == 127 || (ip != [0; 4] && ip == local_ip())
+}
+
+/// `destination`'a giden paketlerin kaynak adresi: yerel hedeflerde hedefin kendisi (Linux gibi), ötekilerde kendi adresimiz.
+pub fn source_for(destination: [u8; 4]) -> [u8; 4] {
+    if is_local(destination) { destination } else { local_ip() }
+}
+
+/// Yerel (loopback) paketler: `send_ip` ekler, `process_incoming` işler.
+static LOOPBACK: SpinLock<VecDeque<Vec<u8>>> = SpinLock::new(VecDeque::new());
+
 pub(crate) fn set_config(config: Config) {
     *CONFIG.lock() = config;
     ARP_CACHE.lock().clear(); // eski alt ağın girdileri geçersiz
@@ -146,9 +159,17 @@ fn netd() {
 /// Kartın aldığı tüm çerçeveleri işler; işlenen çerçeve sayısını döndürür.
 pub fn process_incoming() -> usize {
     let frames = virtio_net::poll();
-    let count = frames.len();
+    let mut count = frames.len();
     for frame in frames {
         handle_frame(&frame);
+    }
+    // Yerel paketler; işlenirken yenileri eklenebilir (ACK gibi), kuyruk boşalana kadar sürer
+    loop {
+        let Some(packet) = LOOPBACK.lock().pop_front() else {
+            break;
+        };
+        handle_ipv4(&packet, [0; 6]);
+        count += 1;
     }
     count
 }
@@ -282,7 +303,8 @@ fn resolve(ip: [u8; 4]) -> Option<[u8; 6]> {
 
 pub(crate) fn send_ip(destination: [u8; 4], protocol: u8, payload: &[u8]) -> Result<(), Errno> {
     let broadcast = destination == [255, 255, 255, 255];
-    let mac = if broadcast { BROADCAST_MAC } else { resolve(destination).ok_or(EHOSTUNREACH)? };
+    let local = is_local(destination);
+    let mac = if broadcast || local { BROADCAST_MAC } else { resolve(destination).ok_or(EHOSTUNREACH)? };
     let total = 20 + payload.len();
     let mut packet = Vec::with_capacity(total);
     packet.extend_from_slice(&[0x45, 0]);
@@ -290,11 +312,16 @@ pub(crate) fn send_ip(destination: [u8; 4], protocol: u8, payload: &[u8]) -> Res
     packet.extend_from_slice(&IP_IDENTIFICATION.fetch_add(1, Ordering::Relaxed).to_be_bytes());
     packet.extend_from_slice(&0x4000u16.to_be_bytes()); // bölme yok
     packet.extend_from_slice(&[64, protocol, 0, 0]);
-    packet.extend_from_slice(&local_ip());
+    packet.extend_from_slice(&source_for(destination));
     packet.extend_from_slice(&destination);
     let header_checksum = checksum(&packet[..20]);
     packet[10..12].copy_from_slice(&header_checksum.to_be_bytes());
     packet.extend_from_slice(payload);
+    if local {
+        LOOPBACK.lock().push_back(packet);
+        on_interrupt(); // netd'yi uyandır
+        return Ok(());
+    }
     send_ethernet(mac, ETHERTYPE_IPV4, &packet).map_err(|()| EHOSTUNREACH)
 }
 
@@ -312,17 +339,19 @@ fn handle_ipv4(packet: &[u8], source_mac: [u8; 6]) {
     }
     let source: [u8; 4] = packet[12..16].try_into().unwrap();
     let destination: [u8; 4] = packet[16..20].try_into().unwrap();
-    if destination != local_ip() && destination != [255, 255, 255, 255] && destination[3] != 255 {
+    if !is_local(destination) && destination != [255, 255, 255, 255] && destination[3] != 255 {
         return;
     }
-    // Çerçeveyi gönderen bir sonraki sekmedir: yanıtlarken ARP sorgusuna gerek kalmasın.
-    learn(next_hop(source), source_mac);
+    // Çerçeveyi gönderen bir sonraki sekmedir: yanıtlarken ARP sorgusuna gerek kalmasın (yerel paketlerde çerçeve yok).
+    if source_mac != [0; 6] {
+        learn(next_hop(source), source_mac);
+    }
 
     let payload = &packet[header_length..total];
     match packet[9] {
         PROTOCOL_ICMP => handle_icmp(source, payload),
         PROTOCOL_UDP => handle_udp(source, payload),
-        tcp::PROTOCOL_TCP => tcp::handle_segment(source, payload),
+        tcp::PROTOCOL_TCP => tcp::handle_segment(source, destination, payload),
         _ => {}
     }
 }
