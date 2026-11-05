@@ -2,6 +2,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 
 use crate::files::Handle;
+use crate::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use crate::sync::SpinLock;
 use crate::syscall::{EBADF, EPIPE};
 use crate::vfs::{Errno, Kind, Stat};
@@ -68,12 +69,25 @@ impl Handle for PipeReader {
         }
         if count > 0 {
             self.0.waiters.wake_all();
+            crate::poll::notify();
         }
         Ok(count)
     }
 
     fn write(&self, _buffer: &[u8]) -> Result<usize, Errno> {
         Err(EBADF)
+    }
+
+    fn poll_mask(&self) -> u32 {
+        let state = self.0.state.lock();
+        let mut mask = 0;
+        if !state.buffer.is_empty() {
+            mask |= POLLIN;
+        }
+        if state.writers == 0 {
+            mask |= POLLHUP;
+        }
+        mask
     }
 
     fn stat(&self) -> Result<Stat, Errno> {
@@ -84,6 +98,17 @@ impl Handle for PipeReader {
 impl Handle for PipeWriter {
     fn read(&self, _buffer: &mut [u8]) -> Result<usize, Errno> {
         Err(EBADF)
+    }
+
+    fn poll_mask(&self) -> u32 {
+        let state = self.0.state.lock();
+        if state.readers == 0 {
+            POLLERR
+        } else if state.buffer.len() < CAPACITY {
+            POLLOUT
+        } else {
+            0
+        }
     }
 
     fn stat(&self) -> Result<Stat, Errno> {
@@ -111,6 +136,7 @@ impl Handle for PipeWriter {
                 true
             });
             self.0.waiters.wake_all();
+            crate::poll::notify();
             if !satisfied {
                 break; // sinyalle bölündü: o ana kadar yazılanı döndür
             }
@@ -126,6 +152,7 @@ impl Drop for PipeReader {
     fn drop(&mut self) {
         self.0.state.lock().readers -= 1;
         self.0.waiters.wake_all();
+        crate::poll::notify();
     }
 }
 
@@ -133,5 +160,6 @@ impl Drop for PipeWriter {
     fn drop(&mut self) {
         self.0.state.lock().writers -= 1;
         self.0.waiters.wake_all();
+        crate::poll::notify();
     }
 }

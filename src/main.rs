@@ -25,6 +25,7 @@ mod net;
 mod pci;
 mod pic;
 mod pipe;
+mod poll;
 mod pit;
 mod pmm;
 mod port;

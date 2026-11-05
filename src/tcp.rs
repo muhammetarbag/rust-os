@@ -665,6 +665,7 @@ impl Conn {
             self.deliver_to_listener();
         }
         self.waiters.wake_all();
+        crate::poll::notify();
         let _ = self.transmit(out);
     }
 
@@ -678,6 +679,7 @@ impl Conn {
         } else {
             listener.queue.lock().push_back(self.clone());
             listener.waiters.wake_all();
+            crate::poll::notify();
         }
     }
 
@@ -836,6 +838,7 @@ pub fn tick() {
         };
         if changed {
             conn.waiters.wake_all();
+            crate::poll::notify();
         }
         let _ = conn.transmit(out);
         if closed {
@@ -898,6 +901,34 @@ impl Drop for TcpSocket {
 }
 
 impl Handle for TcpSocket {
+    fn poll_mask(&self) -> u32 {
+        use crate::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
+        let sock = self.sock.lock().clone();
+        match sock {
+            Sock::Fresh | Sock::Bound(_) => POLLOUT | POLLHUP,
+            Sock::Listening(listener) => {
+                if listener.queue.lock().is_empty() { 0 } else { POLLIN }
+            }
+            Sock::Connected(conn) => {
+                let t = conn.tcb.lock();
+                let mut mask = 0;
+                if !t.recv_buf.is_empty() || t.fin_received || t.state == State::Closed {
+                    mask |= POLLIN; // okuma 0 (dosya sonu) ya da hata döndürür
+                }
+                if matches!(t.state, State::Established | State::CloseWait) && !t.fin_queued && t.send_buf.len() < SEND_CAP {
+                    mask |= POLLOUT;
+                }
+                if t.error.is_some() {
+                    mask |= POLLERR;
+                }
+                if t.state == State::Closed || (t.fin_received && t.fin_queued) {
+                    mask |= POLLHUP;
+                }
+                mask
+            }
+        }
+    }
+
     fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
         let conn = self.conn()?;
         if buffer.is_empty() {

@@ -7,7 +7,7 @@ use crate::syscall::{EBADF, EINVAL, EMFILE, ENOTDIR, ENOTSOCK, ESPIPE};
 use crate::vfs::{Errno, Kind, Resolved, Stat};
 use crate::{print, tty};
 
-const MAX_FDS: usize = 64;
+const MAX_FDS: usize = 256;
 
 pub const SEEK_SET: u32 = 0;
 pub const SEEK_CUR: u32 = 1;
@@ -42,6 +42,11 @@ pub trait Handle: Send + Sync {
     /// Terminal mi? (`isatty`, `ioctl` için)
     fn is_tty(&self) -> bool {
         false
+    }
+    /// `poll`/`select` için anlık hazır olma durumu (`POLLIN`, `POLLOUT`, `POLLHUP`, `POLLERR`); durumu değiştiren her yer
+    /// `poll::notify()` çağırmalıdır. Varsayılan: normal dosyalar gibi her zaman okunabilir ve yazılabilir.
+    fn poll_mask(&self) -> u32 {
+        crate::poll::POLLIN | crate::poll::POLLOUT
     }
 
     // Soket işlemleri: yalnızca ağ soketleri uygular, diğer nesneler `ENOTSOCK` döndürür.
@@ -139,6 +144,10 @@ pub struct Console;
 impl Handle for Console {
     fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
         tty::read(buffer)
+    }
+
+    fn poll_mask(&self) -> u32 {
+        tty::poll_mask()
     }
 
     fn write(&self, buffer: &[u8]) -> Result<usize, Errno> {

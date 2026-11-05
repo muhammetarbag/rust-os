@@ -24,7 +24,7 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 ## H0. Test koşucusu  <- BİTTİ (2026-11-05)
 - `tests/run_all.py`: tüm testleri sırayla koşturur, özet basar, düşen sayısını çıkış koduyla döner.
 
-## H1. poll / select  <- SIRADA
+## H1. poll / select  <- BİTTİ (2026-11-05; `docs/notes/m21-poll-select.md`, `tests/poll_test.py`)
 - Linux numaraları: `poll` 7, `ppoll` 271, `select` 23, `pselect6` 270 (`epoll` bu madde dışında).
 - `Handle`'a hazır olma sorgusu (okunabilir / yazılabilir / kapandı / hata) eklenir: boru, TTY, `/dev/null`, UDP ve TCP soketleri,
   normal dosyalar (hep hazır).
@@ -35,7 +35,7 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 - Bitti ölçütü: C programı `select` ile stdin + boru + TCP soketini birlikte bekler; Rust tarafında `poll` kütüphane sarmalayıcısı;
   `nc` tek süreçle çalışır; ana makine tarafı gerçek karşı taraf (TCP). Zaman aşımı, Ctrl-C ve kapanan uç (`POLLHUP`) ayrı adımlarla sınanır.
 
-## H2. Kabuk betikleri
+## H2. Kabuk betikleri  <- SIRADA
 - `;`, `&&`, `||`, `$DEĞİŞKEN`, `$?`, `VAR=değer`, `export`, tek/çift tırnak, `*` ve `?` glob, `#` yorum, `sh dosya` ile betik çalıştırma,
   `#!` satırı (çekirdekte `execve`), `if/then/else/fi`, `for ... in ...; do ...; done`, `while`.
 - Bitti ölçütü: OS içinde yazılan betik (`ed` ile) çalışır; koşul, döngü ve glob içeren betik doğru çıktıyı verir; `shell_test` düşmez.
@@ -68,4 +68,5 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 
 | Madde | Tarih | Commit | Not |
 |---|---|---|---|
-| H0 | 2026-11-05 | (bu commit) | `tests/run_all.py` |
+| H0 | 2026-11-05 | `3c85608` | `tests/run_all.py` |
+| H1 | 2026-11-05 | (bkz. git log) | `poll`/`ppoll`/`select`/`pselect6`, tek süreçli `nc`, fd sınırı 256; 17/17 test |

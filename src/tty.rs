@@ -104,6 +104,7 @@ pub fn input(byte: u8) {
     }
     if woke {
         READERS.wake_all();
+        crate::poll::notify();
     }
 }
 
@@ -144,4 +145,11 @@ pub fn read(buffer: &mut [u8]) -> Result<usize, crate::vfs::Errno> {
         }
     });
     if satisfied { Ok(count) } else { Err(crate::syscall::EINTR) }
+}
+
+/// `poll`: okunacak satır ya da dosya sonu var mı (yazma hep mümkün).
+pub fn poll_mask() -> u32 {
+    let tty = TTY.lock();
+    let readable = !tty.ready.is_empty() || tty.eof;
+    crate::poll::POLLOUT | if readable { crate::poll::POLLIN } else { 0 }
 }

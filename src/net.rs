@@ -433,6 +433,7 @@ fn handle_udp(source: [u8; 4], packet: &[u8]) {
         }
         drop(queue);
         socket.waiters.wake_all();
+        crate::poll::notify();
     }
 }
 
@@ -529,6 +530,10 @@ impl Handle for UdpSocket {
         packet.extend_from_slice(data);
         send_ip(ip, PROTOCOL_UDP, &packet)?;
         Ok(data.len())
+    }
+
+    fn poll_mask(&self) -> u32 {
+        crate::poll::POLLOUT | if self.inner.queue.lock().is_empty() { 0 } else { crate::poll::POLLIN }
     }
 
     fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, [u8; 4], u16), Errno> {

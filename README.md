@@ -48,6 +48,7 @@ python3 -I tests/signal_test.py  # Ctrl-C ve sinyaller
 python3 -I tests/jobs_test.py    # arka plan işleri, /dev/null
 python3 -I tests/net_test.py     # ağ: ping, UDP (ana makine <-> guest)
 python3 -I tests/tcp_test.py     # TCP: wget/nc/httpd, pencere yönetimi, paket kaybı (`netdrop`)
+python3 -I tests/poll_test.py    # poll/ppoll/select/pselect: borular, TTY, TCP (zaman aşımı ve uyanma süreleri dahil)
 python3 -I tests/dhcp_test.py    # DHCP (farklı alt ağ) ve DNS (sahte sunucu), adla bağlanma
 python3 -I tests/sigh_test.py    # kullanıcı sinyal işleyicileri (musl c-sigdemo)
 python3 -I tests/jobctl_test.py  # Ctrl-Z, bg/fg, SIGSTOP/SIGCONT

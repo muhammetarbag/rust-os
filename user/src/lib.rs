@@ -842,6 +842,26 @@ pub fn sleep(ticks: u64) {
     syscall(SYS_SLEEP, ticks, 0, 0);
 }
 
+pub const POLLIN: i16 = 0x1;
+pub const POLLOUT: i16 = 0x4;
+pub const POLLERR: i16 = 0x8;
+pub const POLLHUP: i16 = 0x10;
+pub const POLLNVAL: i16 = 0x20;
+
+/// `struct pollfd`
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+/// `poll`: hazır tanımlayıcı sayısı (0 = zaman aşımı) ya da negatif hata kodu. `timeout_ms < 0`: sonsuz.
+pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> i64 {
+    syscall(7, fds.as_mut_ptr() as u64, fds.len() as u64, timeout_ms as i64 as u64)
+}
+
 core::arch::global_asm!(
     r#"
     .section .text

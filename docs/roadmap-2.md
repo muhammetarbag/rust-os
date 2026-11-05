@@ -16,7 +16,7 @@ sağlamlaştırma/SMP başlangıcı); her biri ayrı commit'te, notu `docs/notes
 - Boyut: kernel `src/` yaklaşık 7300 satır Rust; kullanıcı alanı (`user/`) Rust + C.
 - Çalıştırma: `./tools/build-musl.sh && ./tools/build-tcc.sh` (bir kez; indirir ve derler, çıktılar `third_party/` altında,
   git'e girmez), sonra `./run.sh`. Kabuk seri terminalde ve ekrandaki yazı konsolunda; `exit` ile QEMU kapanır.
-- Testler (hepsi şu an geçiyor, her biri 1-3 dakika sürer, sırayla çalıştırılmalı: `disk_test` diski siler):
+- Testler (hepsi şu an geçiyor, çoğu dakikanın altında; `tcp_test` ~6 dk; tümü: `python3 -I tests/run_all.py`, sırayla çalıştırılmalı: `disk_test` diski siler):
   `python3 -I tests/shell_test.py` (23 adım), `tcc_test.py` (13), `disk_test.py`, `signal_test.py` (8), `jobs_test.py` (20),
   `net_test.py` (12), `tcp_test.py` (TCP), `dhcp_test.py` (DHCP + DNS), `sigh_test.py` (sinyal işleyicileri), `jobctl_test.py` (iş denetimi), `tools_test.py` (araçlar + ed; diski sıfırlar, ana makinede e2fsck), `cache_test.py` (ext2 blok önbelleği), `stack_test.py` (kullanıcı yığını büyümesi), `kstack_test.py` (çekirdek yığını koruma sayfası; taşmada QEMU'yu kendisi öldürür), `irq_test.py` (ağ kesmesi), `smp_test.py` (`-smp 2`). Ayrıca kernel her açılışta kendi testlerini çalıştırır (bellek, scheduler, kullanıcı alanı,
   dosya sistemi, `cowtest`, `sigtest`, musl C programları); biri düşerse panic eder ve kabuk hiç açılmaz.
@@ -173,7 +173,7 @@ test için `netdrop` (syscall 406) ve `sum -y` eklendi. Aşağıdaki taslak tari
 
 ### G. Olası sonraki işler  <- `docs/roadmap-3.md`'ye taşındı ve sıralandı (aşağıdaki liste tarihsel)
 - Gerçek SMP (m20 F4'ün sınırları): CPU başına GDT/TSS/IDT, yerel APIC zamanlayıcı, çalışma kuyruğu, çok çekirdek güvenli kilitler, TLB shootdown.
-- Disk için kesme/DMA tamamlanma bildirimi, ağ gönderiminde kesme; `poll`/`select` (şimdilik `nc` gibi araçlar iki süreç kullanıyor).
+- Disk için kesme/DMA tamamlanma bildirimi, ağ gönderiminde kesme; `poll`/`select` (`poll`/`select` roadmap-3 H1'de yapıldı).
 - TCP: tıkanıklık denetimi, SACK, loopback; DNS: önbellek, TCP'ye geçiş; DHCP kira yenileme; `ed` için regex, `sh` için `;`/`&&`/değişken.
 - `main` dalına merge ve uzak depo (remote) kararı kullanıcıya ait.
 

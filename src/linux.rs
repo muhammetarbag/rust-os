@@ -11,6 +11,10 @@ use crate::vfs::{self, Errno};
 use crate::vmm::{self, AddressSpace};
 use crate::{boot, pit, pmm, process, sysfile, sysnet, tty};
 
+const SYS_POLL: u64 = 7;
+const SYS_SELECT: u64 = 23;
+const SYS_PSELECT6: u64 = 270;
+const SYS_PPOLL: u64 = 271;
 const SYS_KILL: u64 = 62;
 const SYS_SETPGID: u64 = 109;
 const SYS_GETPGRP: u64 = 111;
@@ -459,6 +463,10 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_RT_SIGACTION => crate::signal::sys_rt_sigaction(a, b, c, d),
         SYS_RT_SIGPROCMASK => crate::signal::sys_rt_sigprocmask(a, b, c, d),
         SYS_RT_SIGRETURN => crate::signal::sys_sigreturn(frame),
+        SYS_POLL => result(crate::poll::sys_poll(a, b, c)),
+        SYS_PPOLL => result(crate::poll::sys_ppoll(a, b, c, d)),
+        SYS_SELECT => result(crate::poll::sys_select(a, b, c, d, e)),
+        SYS_PSELECT6 => result(crate::poll::sys_pselect6(a, b, c, d, e)),
         SYS_PAUSE => crate::signal::sys_pause(),
         SYS_ALARM => crate::signal::sys_alarm(a),
         SYS_SETITIMER => crate::signal::sys_setitimer(a, b, c),
