@@ -58,11 +58,10 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 - Bitti ölçütü: Disk G/Ç sırasında CPU başka göreve geçer (ölçülür); `fsync` sonrası çökme benzetimi (QEMU'yu sert öldürme) tutarlı;
   `e2fsck` temiz.
 
-## H6. Gerçek SMP  <- SIRADA
-- Aşamalar: CPU başına GDT/TSS/IDT ve yerel APIC zamanlayıcı → tek kilitle (büyük çekirdek kilidi) iki CPU'da görev çalıştırma →
-  çalışma kuyruğu ve ince taneli kilitler → TLB shootdown.
-- Bitti ölçütü: İki CPU'da aynı anda iki yoğunluk döngüsü gerçekten paralel ilerler (toplam hız ~2x); mevcut tüm testler `-smp 2` ile de
-  geçer; `boot-hunt.py` ile `-smp 2` yüzlerce açılışta hatasız.
+## H6. Gerçek SMP  <- H6a BİTTİ (2026-11-05; `docs/notes/m26-smp-gdt-lapic.md`, `tests/smp_test.py`)
+- H6a (BİTTİ): CPU başına GDT/TSS, `PerCpu` yapısı, `swapgs` disiplini, yerel APIC sürücüsü ve kalibre edilmiş periyodik LAPIC zamanlayıcısı; 23/23 test firesiz.
+- H6b (SIRADA): Büyük Çekirdek Kilidi (BKL) ve AP'de görev çalıştırma (iki CPU'da eşzamanlı kullanıcı alanı paralel ilerlemesi).
+- H6c: İnce taneli kilitler, çalışma kuyrukları, IPI ve TLB shootdown; `boot-hunt.py` ile `-smp 2` yüzlerce açılışta hatasız.
 
 ## Kayıt defteri (bitenler)
 
@@ -74,3 +73,4 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 | H4 | 2026-11-05 | "Loopback, TCP Reno..." ve "DHCP kira yenileme, DNS onbellegi" (git log) | loopback, Reno, sıfır pencere düzeltmesi, DHCP yenileme, DNS önbelleği + CNAME; `tcp_test` 360 → 160 sn |
 | H3 | 2026-11-05 | "busybox uyumlulugu" (git log) | busybox 1.36.1 (55 applet, ash) çalışıyor; `rt_sigsuspend`, `st_ino`, `chown`, `link` eklendi |
 | H2 | 2026-11-05 | "Kabuk betikleri" (git log) | kabuk dili (değişken, `$()`, glob, if/for/while, betik, `#!`), `exec` 96 argüman |
+| H6a | 2026-11-05 | (bu commit) | CPU başına GDT/TSS, swapgs per-CPU yığını, yerel APIC MMIO ve periyodik LAPIC zamanlayıcısı; 23/23 test |

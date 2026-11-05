@@ -19,6 +19,7 @@ mod idt;
 mod initrd;
 mod keyboard;
 mod kstack;
+mod lapic;
 mod linux;
 mod memtest;
 mod net;
@@ -62,6 +63,7 @@ pub extern "C" fn _start() -> ! {
     println!("merhaba kernel");
 
     fpu::init();
+    smp::init_bsp();
     gdt::init();
     syscall::init();
     idt::init();
@@ -85,6 +87,7 @@ pub extern "C" fn _start() -> ! {
         heap::HEAP_SIZE / 1024
     );
     memtest::run();
+    lapic::init();
 
     if blockdev::init() {
         println!("disk: virtio-blk, {} MiB", blockdev::capacity_sectors().unwrap_or(0) * 512 / (1024 * 1024));
@@ -101,6 +104,7 @@ pub extern "C" fn _start() -> ! {
     }
     time::set_tsc_rate(time::rdtsc() - tsc_start, pit::ticks() - tick_start);
     println!("zamanlayici calisiyor: {} tick = 1 saniye", pit::ticks());
+    lapic::calibrate_timer();
     smp::init();
     vfs::start_flusher();
 

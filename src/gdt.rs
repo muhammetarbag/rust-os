@@ -2,6 +2,8 @@ use core::arch::asm;
 use core::mem::size_of;
 use core::ptr;
 
+use crate::smp::MAX_CPUS;
+
 pub const KERNEL_CS: u16 = 0x08;
 pub const KERNEL_DS: u16 = 0x10;
 const TSS_SELECTOR: u16 = 0x28;
@@ -12,7 +14,13 @@ const STACK_SIZE: usize = 4096 * 5;
 #[repr(C, align(16))]
 struct Stack([u8; STACK_SIZE]);
 
-static mut DOUBLE_FAULT_STACK: Stack = Stack([0; STACK_SIZE]);
+impl Stack {
+    const fn new() -> Self {
+        Self([0; STACK_SIZE])
+    }
+}
+
+static mut DOUBLE_FAULT_STACKS: [Stack; MAX_CPUS] = [const { Stack::new() }; MAX_CPUS];
 
 #[repr(C, packed)]
 struct Tss {
@@ -25,19 +33,25 @@ struct Tss {
     iopb_offset: u16,
 }
 
-static mut TSS: Tss = Tss {
-    reserved0: 0,
-    rsp: [0; 3],
-    reserved1: 0,
-    ist: [0; 7],
-    reserved2: 0,
-    reserved3: 0,
-    iopb_offset: 0,
-};
+impl Tss {
+    const fn new() -> Self {
+        Self {
+            reserved0: 0,
+            rsp: [0; 3],
+            reserved1: 0,
+            ist: [0; 7],
+            reserved2: 0,
+            reserved3: 0,
+            iopb_offset: 0,
+        }
+    }
+}
+
+static mut TSS_TABLE: [Tss; MAX_CPUS] = [const { Tss::new() }; MAX_CPUS];
 
 // Sıra: boş, kernel kod, kernel veri, kullanıcı veri, kullanıcı kod, TSS (2 giriş).
 // Kullanıcı girişlerinin sırası SYSCALL/SYSRET'in beklediği düzene göredir (M5).
-static mut GDT: [u64; 7] = [0; 7];
+static mut GDT_TABLE: [[u64; 7]; MAX_CPUS] = [const { [0; 7] }; MAX_CPUS];
 
 #[repr(C, packed)]
 struct DescriptorTablePointer {
@@ -56,15 +70,21 @@ fn tss_descriptor(base: u64, limit: u64) -> (u64, u64) {
 }
 
 /// Ring 3'ten ring 0'a geçişte (kesme, istisna) CPU'nun kullanacağı yığının tepesi.
-pub fn set_kernel_stack(top: u64) {
-    unsafe { (&raw mut TSS.rsp).cast::<u64>().write_unaligned(top) };
+pub fn set_kernel_stack(cpu_id: usize, top: u64) {
+    assert!(cpu_id < MAX_CPUS);
+    unsafe { (&raw mut TSS_TABLE[cpu_id].rsp).cast::<u64>().write_unaligned(top) };
 }
 
 pub fn init() {
+    init_cpu(0);
+}
+
+pub fn init_cpu(cpu_id: usize) {
+    assert!(cpu_id < MAX_CPUS);
     unsafe {
-        let stack_top = (&raw const DOUBLE_FAULT_STACK as u64) + STACK_SIZE as u64;
+        let stack_top = (&raw const DOUBLE_FAULT_STACKS[cpu_id] as u64) + STACK_SIZE as u64;
         ptr::write(
-            &raw mut TSS,
+            &raw mut TSS_TABLE[cpu_id],
             Tss {
                 reserved0: 0,
                 rsp: [0; 3],
@@ -76,9 +96,9 @@ pub fn init() {
             },
         );
 
-        let (tss_low, tss_high) = tss_descriptor(&raw const TSS as u64, size_of::<Tss>() as u64 - 1);
+        let (tss_low, tss_high) = tss_descriptor(&raw const TSS_TABLE[cpu_id] as u64, size_of::<Tss>() as u64 - 1);
         ptr::write(
-            &raw mut GDT,
+            &raw mut GDT_TABLE[cpu_id],
             [
                 0,
                 0x00AF_9A00_0000_FFFF, // kernel kod (64-bit, ring 0)
@@ -92,7 +112,7 @@ pub fn init() {
 
         let pointer = DescriptorTablePointer {
             limit: (size_of::<[u64; 7]>() - 1) as u16,
-            base: &raw const GDT as u64,
+            base: &raw const GDT_TABLE[cpu_id] as u64,
         };
         asm!("lgdt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
 

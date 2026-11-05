@@ -74,23 +74,17 @@ pub const ETIMEDOUT: i64 = -110;
 pub const EHOSTUNREACH: i64 = -113;
 
 // SYSCALL yığını değiştirmez: kullanıcı rsp'sini kaydedip görevin kernel yığınına geçeriz.
-// Tek çekirdek ve giriş boyunca kesmeler kapalı olduğundan bu iki statik yeterlidir.
-#[unsafe(no_mangle)]
-static mut SYSCALL_KERNEL_RSP: u64 = 0;
-#[unsafe(no_mangle)]
-static mut SYSCALL_USER_RSP: u64 = 0;
-
-// Yığındaki yazmaç düzeni `SyscallFrame` ile birebir eşleşmeli. `syscall_exit_path`
-// yeni oluşturulan süreçler ve fork çocuğu tarafından da kullanılır: kernel yığınına
-// hazırlanmış bir çerçeveyi geri yükleyip `sysretq` ile ring 3'e geçer.
+// Her çekirdeğin kendi PerCpu yapısı vardır; swapgs ile GS tabanından erişilir:
+// offset 0 = kernel_rsp, offset 8 = user_rsp_scratch.
 global_asm!(
     r#"
     .section .text
     .global syscall_entry
     syscall_entry:
-        mov [rip + SYSCALL_USER_RSP], rsp
-        mov rsp, [rip + SYSCALL_KERNEL_RSP]
-        push qword ptr [rip + SYSCALL_USER_RSP]
+        swapgs
+        mov gs:[8], rsp
+        mov rsp, gs:[0]
+        push qword ptr gs:[8]
         push r11
         push rcx
         push rax
@@ -129,6 +123,7 @@ global_asm!(
         pop rcx
         pop r11
         pop rsp
+        swapgs
         sysretq
     "#
 );
@@ -203,17 +198,18 @@ pub fn init() {
     write_msr(MSR_SFMASK, RFLAGS_IF | RFLAGS_TF | RFLAGS_DF);
 }
 
-const MSR_FS_BASE: u32 = 0xC000_0100;
-
 /// Kullanıcı iş parçacığı yerel depolamasının (TLS) taban adresi; libc `arch_prctl` ile ayarlar.
 pub fn write_fs_base(base: u64) {
-    write_msr(MSR_FS_BASE, base);
+    write_msr(cpu::MSR_FS_BASE, base);
 }
 
 /// Bu göreve ring 3'ten dönüşlerde (kesme, istisna, syscall) kullanılacak kernel yığını.
 pub fn set_kernel_stack(top: u64) {
-    gdt::set_kernel_stack(top);
-    unsafe { (&raw mut SYSCALL_KERNEL_RSP).write(top) };
+    let cpu_id = crate::smp::current_cpu_id();
+    gdt::set_kernel_stack(cpu_id, top);
+    unsafe {
+        asm!("mov gs:[0], {}", in(reg) top, options(nomem, nostack, preserves_flags));
+    }
 }
 
 #[unsafe(no_mangle)]

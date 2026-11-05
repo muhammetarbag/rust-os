@@ -158,6 +158,7 @@ global_asm!(
         pop rbx
         pop rax
         add rsp, 16
+        swapgs
         iretq
     "#
 );

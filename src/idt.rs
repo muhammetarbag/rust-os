@@ -5,9 +5,10 @@ use crate::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS};
 use crate::{blockdev, cpu, keyboard, kstack, pic, pit, port, println, process, scheduler, serial, signal, tty, virtio_net};
 
 const VECTOR_COUNT: usize = 256;
-const STUB_COUNT: usize = 48; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
+const STUB_COUNT: usize = 64; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları, 48 LAPIC timer, 49 IPI, 50-63 serbest
 
 pub const IRQ_BASE: u8 = 32;
+pub const VECTOR_LAPIC_TIMER: u64 = crate::lapic::VECTOR_LAPIC_TIMER as u64;
 const VECTOR_BREAKPOINT: u64 = 3;
 const VECTOR_DOUBLE_FAULT: u64 = 8;
 const VECTOR_GENERAL_PROTECTION: u64 = 13;
@@ -34,7 +35,7 @@ global_asm!(
     .endm
 
     .section .text
-    .irp vec, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
+    .irp vec, 0,1,2,3,4,5,6,7,9,15,16,18,19,20,22,23,24,25,26,27,28,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
         ISR_NOERR \vec
     .endr
     .irp vec, 8,10,11,12,13,14,17,21,29,30
@@ -57,9 +58,17 @@ global_asm!(
         push r13
         push r14
         push r15
+        test byte ptr [rsp + 144], 3
+        jz 1f
+        swapgs
+    1:
         mov rdi, rsp
         cld
         call interrupt_handler
+        test byte ptr [rsp + 144], 3
+        jz 2f
+        swapgs
+    2:
         pop r15
         pop r14
         pop r13
@@ -78,10 +87,14 @@ global_asm!(
         add rsp, 16
         iretq
 
+    .global isr_spurious
+    isr_spurious:
+        iretq
+
     .section .rodata
     .global isr_stub_table
     isr_stub_table:
-    .irp vec, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47
+    .irp vec, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
         .quad isr_stub_\vec
     .endr
     "#
@@ -89,6 +102,7 @@ global_asm!(
 
 unsafe extern "C" {
     static isr_stub_table: [u64; STUB_COUNT];
+    fn isr_spurious();
 }
 
 #[repr(C)]
@@ -173,7 +187,14 @@ pub fn init() {
             };
             idt.add(vector).write(Entry::interrupt_gate(isr_stub_table[vector], ist));
         }
+        idt.add(255).write(Entry::interrupt_gate(isr_spurious as *const () as usize as u64, 0));
 
+        init_cpu();
+    }
+}
+
+pub fn init_cpu() {
+    unsafe {
         let pointer = DescriptorTablePointer {
             limit: (size_of::<[Entry; VECTOR_COUNT]>() - 1) as u16,
             base: &raw const IDT as u64,
@@ -228,7 +249,18 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
         VECTOR_TIMER => {
             pit::tick();
             pic::end_of_interrupt(frame.vector as u8);
-            scheduler::on_tick();
+            if !crate::lapic::timer_enabled() {
+                scheduler::on_tick();
+            }
+        }
+        VECTOR_LAPIC_TIMER => {
+            crate::lapic::eoi();
+            let cpu_id = crate::smp::current_cpu_id();
+            if cpu_id == 0 {
+                scheduler::on_tick();
+            } else {
+                crate::smp::record_ap_tick(cpu_id);
+            }
         }
         VECTOR_KEYBOARD => {
             let scancode = unsafe { port::inb(0x60) };
@@ -261,8 +293,10 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
     }
 
     // Zamanlayıcı dışı bir kesme (disk, ağ, klavye) bir görevi uyandırdıysa hemen yeniden zamanla (10 ms'lik vuruşu bekleme).
-    if frame.vector != VECTOR_TIMER && frame.vector >= IRQ_BASE as u64 {
-        scheduler::preempt_after_irq();
+    if frame.vector != VECTOR_TIMER && frame.vector != VECTOR_LAPIC_TIMER && frame.vector >= IRQ_BASE as u64 {
+        if crate::smp::current_cpu_id() == 0 {
+            scheduler::preempt_after_irq();
+        }
     }
 
     // Kullanıcı kodu bu kesmeyle bölündüyse, ring 3'e dönmeden önce bekleyen sinyaller uygulanır.

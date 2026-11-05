@@ -515,11 +515,12 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_SYNC => sysfile::sys_sync(),
         SYS_SYNCFS => sysfile::sys_fsync(a),
         SYS_CPUINFO => {
-            let (total, online, heartbeat) = crate::smp::status();
-            let mut data = [0u8; 24];
+            let (total, online, heartbeat, ap_ticks) = crate::smp::status();
+            let mut data = [0u8; 32];
             data[..8].copy_from_slice(&(total as u64).to_le_bytes());
             data[8..16].copy_from_slice(&(online as u64).to_le_bytes());
-            data[16..].copy_from_slice(&heartbeat.to_le_bytes());
+            data[16..24].copy_from_slice(&heartbeat.to_le_bytes());
+            data[24..32].copy_from_slice(&ap_ticks.to_le_bytes());
             if process::copy_to_user(a, &data).is_none() { EFAULT } else { 0 }
         }
         SYS_TCSETPGRP => {

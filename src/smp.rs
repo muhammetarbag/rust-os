@@ -1,22 +1,100 @@
-//! Çoklu çekirdek başlangıcı (SMP): Limine ikinci ve sonraki çekirdekleri (AP) bulur; `init` her birini bir park
-//! işlevine yönlendirir. Kapsam bilinçli olarak dar: AP'ler kendi GDT/IDT'sini kurmaz, zamanlayıcı/scheduler kullanmaz ve
-//! kesmeler kapalı kalır; yalnızca çalıştıklarını göstermek için bir "nabız" sayacı artırırlar. Çekirdeğin geri kalanı
-//! (scheduler, kilitler, heap) hâlâ tek çekirdeklidir.
+//! Çoklu çekirdek desteği (SMP):
+//! Limine ikinci ve sonraki çekirdekleri (AP) bulur ve başlatır.
+//! Her CPU'nun kendi GDT'si, TSS'i (kernel yığını), IDT referansı,
+//! yerel APIC'i ve PerCpu yapısı (GS tabanı) vardır.
 
+use core::arch::asm;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use limine::mp::Cpu;
 
-use crate::{boot, cpu, pit, println};
+use crate::{boot, cpu, gdt, idt, lapic, pit, println};
 
-/// Limine'in başlattığı AP'lerin sayısı (her biri `ap_main`e girince artırır).
+pub const MAX_CPUS: usize = 8;
+
+#[repr(C)]
+pub struct PerCpu {
+    pub kernel_rsp: u64,       // offset 0: syscall_entry'de kernel yığını tepesi
+    pub user_rsp_scratch: u64, // offset 8: syscall_entry'de kullanıcı rsp'sini geçici saklama
+    pub cpu_id: u32,           // offset 16: mantıksal CPU numarası (0, 1, ...)
+    pub lapic_id: u32,         // offset 20: donanım yerel APIC kimliği
+    pub current_task_id: u64,  // offset 24: bu CPU'da koşan güncel görev
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(PerCpu, kernel_rsp) == 0);
+    assert!(core::mem::offset_of!(PerCpu, user_rsp_scratch) == 8);
+    assert!(core::mem::offset_of!(PerCpu, cpu_id) == 16);
+    assert!(core::mem::offset_of!(PerCpu, lapic_id) == 20);
+    assert!(core::mem::offset_of!(PerCpu, current_task_id) == 24);
+};
+
+pub static mut PER_CPU: [PerCpu; MAX_CPUS] = [const {
+    PerCpu {
+        kernel_rsp: 0,
+        user_rsp_scratch: 0,
+        cpu_id: 0,
+        lapic_id: 0,
+        current_task_id: 0,
+    }
+}; MAX_CPUS];
+
+/// Limine'in başlattığı AP'lerin sayısı.
 static ONLINE: AtomicU32 = AtomicU32::new(0);
-/// Toplam çekirdek sayısı (BSP dahil) ve AP'lerin ortak nabız sayacı.
+/// Toplam çekirdek sayısı (BSP dahil), AP'lerin ortak nabız sayacı ve AP yerel zamanlayıcı vuruşları.
 static TOTAL: AtomicU32 = AtomicU32::new(1);
 static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+static AP_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Bu CPU'nun mantıksal numarasını GS tabanından (offset 16) okur.
+#[inline(always)]
+pub fn current_cpu_id() -> usize {
+    let id: u32;
+    unsafe {
+        asm!("mov {:e}, gs:[16]", out(reg) id, options(nomem, nostack, preserves_flags));
+    }
+    id as usize
+}
+
+/// BSP açılışında çağrılır: CPU 0 için PerCpu ve GS tabanını kurar.
+pub fn init_bsp() {
+    init_per_cpu(0, 0);
+}
+
+/// Verilen CPU için PerCpu yapısını hazırlar ve GS tabanlarını (MSR_GS_BASE ve MSR_KERNEL_GS_BASE) ayarlar.
+pub fn init_per_cpu(cpu_id: usize, lapic_id: u32) {
+    assert!(cpu_id < MAX_CPUS, "cpu_id MAX_CPUS sinirini asti");
+    unsafe {
+        PER_CPU[cpu_id].cpu_id = cpu_id as u32;
+        PER_CPU[cpu_id].lapic_id = lapic_id;
+        PER_CPU[cpu_id].kernel_rsp = 0;
+        PER_CPU[cpu_id].user_rsp_scratch = 0;
+        PER_CPU[cpu_id].current_task_id = 0;
+
+        let ptr = &raw mut PER_CPU[cpu_id] as u64;
+        cpu::write_msr(cpu::MSR_GS_BASE, ptr);
+        cpu::write_msr(cpu::MSR_KERNEL_GS_BASE, 0);
+    }
+}
+
+pub fn record_ap_tick(_cpu_id: usize) {
+    AP_TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn ap_ticks() -> u64 {
+    AP_TICKS.load(Ordering::Relaxed)
+}
 
 /// AP'nin girişi: Limine bu işlevi AP'nin kendi yığınında, 64 bit kipte, kesmeler kapalıyken çağırır.
-unsafe extern "C" fn ap_main(_cpu: &Cpu) -> ! {
+unsafe extern "C" fn ap_main(cpu: &Cpu) -> ! {
+    let cpu_id = ONLINE.load(Ordering::SeqCst) as usize + 1;
+    init_per_cpu(cpu_id, cpu.lapic_id);
+    gdt::init_cpu(cpu_id);
+    idt::init_cpu();
+    lapic::init_cpu();
+    lapic::start_timer_ap();
+    cpu::enable_interrupts();
+
     ONLINE.fetch_add(1, Ordering::SeqCst);
     loop {
         HEARTBEAT.fetch_add(1, Ordering::Relaxed);
@@ -33,6 +111,9 @@ pub fn init() {
     let cpus = response.cpus();
     TOTAL.store(cpus.len() as u32, Ordering::Relaxed);
     let bsp = response.bsp_lapic_id();
+    unsafe {
+        PER_CPU[0].lapic_id = bsp;
+    }
     let mut started = 0;
     for ap in cpus.iter().filter(|ap| ap.lapic_id != bsp) {
         ap.goto_address.write(ap_main);
@@ -45,7 +126,7 @@ pub fn init() {
     println!("smp: {} cekirdek (BSP + {} ek cekirdek calisiyor)", cpus.len(), ONLINE.load(Ordering::SeqCst));
 }
 
-/// (toplam çekirdek, çalışan ek çekirdek, nabız sayacı)
-pub fn status() -> (u32, u32, u64) {
-    (TOTAL.load(Ordering::Relaxed), ONLINE.load(Ordering::SeqCst), HEARTBEAT.load(Ordering::Relaxed))
+/// (toplam çekirdek, çalışan ek çekirdek, nabız sayacı, ap_zamanlayıcı_vuruşları)
+pub fn status() -> (u32, u32, u64, u64) {
+    (TOTAL.load(Ordering::Relaxed), ONLINE.load(Ordering::SeqCst), HEARTBEAT.load(Ordering::Relaxed), ap_ticks())
 }

@@ -19,21 +19,27 @@ def check(name, ok, detail=""):
 
 shell = Shell(env={"QEMU_EXTRA": "-smp 2"})
 boot = shell.clean().decode(errors="replace")
+check("acilis gunlugunde lapic hazir", "lapic: hazir" in boot, next((line for line in boot.splitlines() if "lapic:" in line), "lapic satiri yok"))
+check("acilis gunlugunde lapic zamanlayici kalibre edildi", "lapic zamanlayici: 10 ms =" in boot, next((line for line in boot.splitlines() if "lapic zamanlayici" in line), "lapic zamanlayici satiri yok"))
 check("acilis gunlugunde ek cekirdek calisiyor", "smp: 2 cekirdek (BSP + 1 ek cekirdek calisiyor)" in boot, next((line for line in boot.splitlines() if "smp" in line), "smp satiri yok"))
 
 
-def heartbeat():
+def cpu_stats():
     segment = shell.run(b"cpuinfo", ["cekirdek=2 calisan_ap=1"])
-    match = re.search(r"nabiz=(\d+)", segment)
-    return int(match.group(1)) if match else -1
+    m_hb = re.search(r"nabiz=(\d+)", segment)
+    m_tk = re.search(r"ap_vurus=(\d+)", segment)
+    hb = int(m_hb.group(1)) if m_hb else -1
+    tk = int(m_tk.group(1)) if m_tk else -1
+    return hb, tk
 
 
-first = heartbeat()
+first_hb, first_tk = cpu_stats()
 end = __import__("time").time() + 0.5
 while __import__("time").time() < end:
     shell._pump(0.1)
-second = heartbeat()
-check("ek cekirdek calisiyor: nabiz sayaci artti", first > 0 and second > first + 1000, f"{first} -> {second}")
+second_hb, second_tk = cpu_stats()
+check("ek cekirdek calisiyor: nabiz sayaci artti", first_hb > 0 and second_hb > first_hb + 1000, f"{first_hb} -> {second_hb}")
+check("ek cekirdek lapic zamanlayici vuruslari artiyor", first_tk > 0 and second_tk > first_tk, f"{first_tk} -> {second_tk}")
 shell.run(b"echo kabuk-saglam", ["kabuk-saglam"])
 shell.run(b"ping 10.0.2.2 2", ["2 gonderildi, 2 yanit alindi"], timeout=60)  # ek cekirdekle ag de saglam
 
