@@ -107,7 +107,9 @@ shell.wait_for(PROMPT, 20, mark)
 
 # ---- kill ile SIGSTOP / SIGCONT ----
 segment = shell.run(b"ticker 200 &", [])
-pid = re.search(r"\[(\d+)\] (\d+)", segment).group(2)
+found = re.search(r"\[(\d+)\] (\d+)", segment)
+assert found, f"is numarasi/pid satiri yok: {segment!r}"
+pid = found.group(2)
 pump(0.8)
 shell.run(f"kill -19 {pid}".encode(), [])
 pump(0.4)
@@ -124,13 +126,17 @@ shell.run(b"jobs", [], absent=["Durduruldu"])
 
 # durdurulmuş işe SIGKILL de ulaşır
 segment = shell.run(b"ticker 200 &", [])
-pid = re.search(r"\[(\d+)\] (\d+)", segment).group(2)
+found = re.search(r"\[(\d+)\] (\d+)", segment)
+assert found, f"is numarasi/pid satiri yok: {segment!r}"
+pid = found.group(2)
 pump(0.5)
 shell.run(f"kill -19 {pid}".encode(), [])
 pump(0.4)
-shell.run(f"kill -9 {pid}".encode(), [])
+# Bildirim çocuğun ne zaman öldüğüne göre ya kill komutunun kendi çıktısında ya da sonraki boş satırda çıkar; ikisi de geçerli
+killed = shell.run(f"kill -9 {pid}".encode(), [])
 pump(0.6)
-segment = shell.run(b"", ["Bitti (cikis kodu 137)"])
+segment = killed + shell.run(b"", [])
+check("durdurulmus is SIGKILL ile sonlandi ve bildirildi (kod 137)", "Bitti (cikis kodu 137)" in segment, repr(segment))
 
 shell.failures += failures
 sys.exit(shell.finish())

@@ -304,6 +304,8 @@ pub fn sys_diskstat(command: u64, buffer: u64) -> i64 {
             2 => crate::ext2::set_cache_enabled(false),
             3 => crate::ext2::set_cache_enabled(true),
             4 => crate::ext2::clear_cache(),
+            5 => crate::blockdev::set_force_polling(true),
+            6 => crate::blockdev::set_force_polling(false),
             _ => return Err(EINVAL),
         }
         if buffer != 0 {

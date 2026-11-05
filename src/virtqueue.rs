@@ -99,6 +99,11 @@ impl Queue {
         }
     }
 
+    /// Tamamlanmış (henüz alınmamış) bir zincir var mı? Salt okunur; uyku koşullarında kullanılır.
+    pub fn has_used(&self) -> bool {
+        unsafe { (self.used.add(2) as *const u16).read_volatile() != self.last_used }
+    }
+
     /// Aygıtın tamamladığı bir sonraki zinciri (baş tanımlayıcı, yazılan bayt) döndürür.
     pub fn pop_used(&mut self) -> Option<(u16, u32)> {
         unsafe {

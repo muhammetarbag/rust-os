@@ -31,7 +31,13 @@ segment = shell.run(b"cat &", [])
 second = int(re.search(r"\[(\d+)\]", segment).group(1))
 time.sleep(0.5)
 # cat /dev/null'dan hemen dosya sonu okur ve biter; bildirimi bir sonraki istemden önce gelir
-shell.run(b"echo girdi-hala-kabukta", ["girdi-hala-kabukta", f"[{second}] Bitti", "cat &"], absent=["komut bulunamadi"])
+# Bildirim, cat'in ne kadar çabuk bittiğine göre ya başlatma komutunun kendi istemi öncesinde ya da bir sonraki komutta çıkar; ikisi de geçerli
+echoed = shell.run(b"echo girdi-hala-kabukta", ["girdi-hala-kabukta"], absent=["komut bulunamadi"])
+notified = f"[{second}] Bitti" in segment + echoed and "cat &" in segment + echoed
+print(("[ok]   " if notified else "[HATA] ") + "cat & bitince bildirildi", flush=True)
+if not notified:
+    shell.failures += 1
+    print("       alinan:", repr(segment + echoed))
 
 # kill ile arka plan işini sonlandır; durumu bildirilir
 segment = shell.run(b"spin &", [])
@@ -70,6 +76,15 @@ shell.run(b"fg", ["boyle bir is yok"])
 
 # Arka plan işleri yanlış yerde kullanılırsa
 # `&` artik satir ortasinda da calisir (roadmap-3 H2): ikisi de calismali, sirasi belirsiz
-shell.run(b"echo a & echo b", ["\na\n", "\nb\n"], absent=["sozdizimi hatasi"])
+mark = len(shell.clean())
+shell.run(b"echo a & echo b", [], absent=["sozdizimi hatasi"])
+time.sleep(0.5)  # arka plandaki echo'nun çıktısı istemden sonra da gelebilir
+shell._pump(0.5)
+text = shell.clean()[mark:].decode(errors="replace")
+both = re.search(r"(?:\n|\$ )a\n", text) is not None and re.search(r"(?:\n|\$ )b\n", text) is not None  # arka plan çıktısı istemin hemen ardından gelebilir
+print(("[ok]   " if both else "[HATA] ") + "'echo a & echo b': iki komut da calisti", flush=True)
+if not both:
+    shell.failures += 1
+    print("       alinan:", repr(text))
 
 sys.exit(shell.finish())

@@ -37,6 +37,7 @@ const SYS_NETIRQ: u64 = 409;
 const SYS_CPUINFO: u64 = 410;
 const SYS_TCPSTATS: u64 = 411;
 const SYS_DNSCACHE: u64 = 412;
+const SYS_DISKIRQ: u64 = 413;
 const SYS_SOCKET: u64 = 41;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
@@ -506,6 +507,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_NETIRQ => sysnet::sys_netirq(a),
         SYS_TCPSTATS => sysnet::sys_tcpstats(a),
         SYS_DNSCACHE => sysnet::sys_dnscache(a, b),
+        SYS_DISKIRQ => crate::blockdev::interrupt_count() as i64,
         SYS_CPUINFO => {
             let (total, online, heartbeat) = crate::smp::status();
             let mut data = [0u8; 24];

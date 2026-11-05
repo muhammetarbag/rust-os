@@ -53,7 +53,7 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 - DHCP kira yenileme; DNS önbellek, CNAME takibi.
 - Bitti ölçütü: Her biri sayaç ya da zamanla gösterilir (tıkanıklık penceresi evrimi, loopback transferi, yenileme paketi, önbellek isabeti).
 
-## H5. Disk kesmesi ve gerçek fsync  <- SIRADA
+## H5. Disk kesmesi ve gerçek fsync  <- SÜRÜYOR (1. kısım, kesmeli disk G/Ç BİTTİ: `docs/notes/m25-disk-kesmesi-fsync.md`; geri yazma + fsync kaldı)
 - virtio-blk tamamlanma kesmesi (yoklama yerine uyuma); isteğe bağlı: ext2 yazma önbelleği (geri yazma) + `fsync`/`sync`.
 - Bitti ölçütü: Disk G/Ç sırasında CPU başka göreve geçer (ölçülür); `fsync` sonrası çökme benzetimi (QEMU'yu sert öldürme) tutarlı;
   `e2fsck` temiz.

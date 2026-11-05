@@ -1,4 +1,5 @@
 """OS'u ./run.sh ile QEMU'da başlatıp kabuğu seri porttan süren küçük test altyapısı."""
+import atexit
 import os
 import re
 import select
@@ -23,6 +24,8 @@ class Shell:
         self.proc = subprocess.Popen(
             ["./run.sh"], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=dict(os.environ, **(env or {}))
         )
+        # Test istisnayla biterse QEMU arkada kalmasın (disk kilidini tutup sonraki testleri kilitlerdi)
+        atexit.register(lambda: self.proc.poll() is None and self.proc.kill())
         print("QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...", flush=True)
         self.wait_for(rb"RustOS kabugu", boot_timeout)
         self.wait_for(rb"sh:/\$ ", 10)

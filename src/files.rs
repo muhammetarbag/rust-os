@@ -2,7 +2,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::sync::SpinLock;
+use crate::sync::Mutex;
 use crate::syscall::{EBADF, EINVAL, EMFILE, ENOTDIR, ENOTSOCK, ESPIPE};
 use crate::vfs::{Errno, Kind, Resolved, Stat};
 use crate::{print, tty};
@@ -175,7 +175,7 @@ pub struct FileHandle {
     readable: bool,
     writable: bool,
     append: bool,
-    state: SpinLock<FileState>,
+    state: Mutex<FileState>,
 }
 
 impl FileHandle {
@@ -185,7 +185,7 @@ impl FileHandle {
             readable,
             writable,
             append,
-            state: SpinLock::new(FileState { offset: 0, dir_index: 0 }),
+            state: Mutex::new(FileState { offset: 0, dir_index: 0 }),
         }
     }
 }

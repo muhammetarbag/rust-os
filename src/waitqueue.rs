@@ -38,6 +38,22 @@ impl WaitQueue {
         satisfied
     }
 
+    /// `wait_until` gibi, ama bekleyişi sinyal bölmez (iç kilitler, disk G/Ç'si). `ready`, kesmeler kapalıyken çağrılır.
+    pub fn wait_until_uninterruptible(&self, mut ready: impl FnMut() -> bool) {
+        let interrupts_were_enabled = cpu::interrupts_enabled();
+        loop {
+            cpu::disable_interrupts();
+            if ready() {
+                break;
+            }
+            self.waiters.lock().push(scheduler::current_id());
+            scheduler::block_current();
+        }
+        if interrupts_were_enabled {
+            cpu::enable_interrupts();
+        }
+    }
+
     pub fn wake_all(&self) {
         let waiters = core::mem::take(&mut *self.waiters.lock());
         for id in waiters {

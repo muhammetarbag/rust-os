@@ -1,9 +1,9 @@
 #![no_std]
 #![no_main]
 
-use userland::{diskstat, entry, println};
+use userland::{diskirq, diskstat, entry, println};
 
-/// `diskstat [reset|off|on|clear]`: ext2 blok önbelleğini denetler ve sayaçları yazar:
+/// `diskstat [reset|off|on|clear|poll|irq]`: ext2 blok önbelleğini denetler (`poll`: disk beklemesini meşgul bekleyişe zorlar, `irq`: kesmeye döner) ve sayaçları yazar:
 /// disk_okuma/disk_yazma (aygıta giden istekler), onbellek_isabet/onbellek_kacirma. Komut sayaçları yazmadan ÖNCE uygular
 /// ama yazılan değerler komuttan önceki durumdur (sıfırlamadan önce okumak için).
 fn main(args: &[&str]) -> i32 {
@@ -13,14 +13,17 @@ fn main(args: &[&str]) -> i32 {
         Some("off") => 2,
         Some("on") => 3,
         Some("clear") => 4,
+        Some("poll") => 5,
+        Some("irq") => 6,
         Some(_) => {
-            println!("kullanim: diskstat [reset|off|on|clear]");
+            println!("kullanim: diskstat [reset|off|on|clear|poll|irq]");
             return 2;
         }
     };
     match diskstat(command) {
         Some([reads, writes, hits, misses]) => {
             println!("disk_okuma={} disk_yazma={} onbellek_isabet={} onbellek_kacirma={}", reads, writes, hits, misses);
+            println!("disk_kesme={}", diskirq());
             0
         }
         None => {

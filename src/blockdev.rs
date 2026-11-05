@@ -1,12 +1,14 @@
-//! virtio-blk (eski/legacy PCI arayüzü) blok aygıtı sürücüsü. Kesme kullanmaz: istek gönderilir ve
-//! tamamlanana kadar yoklanır. Her istek sektör (512 bayt) sınırında ve en çok bir sayfa büyüklüğündedir.
+//! virtio-blk (eski/legacy PCI arayüzü) blok aygıtı sürücüsü. İstek gönderilir; tamamlanma KESMEYLE bildirilir ve
+//! bekleyen görev uyur (bu sırada CPU başka görevlere gider). Kesme kaçsa da en çok bir vuruş (10 ms) sonra yoklamayla yakalanır;
+//! kesmelerin kapalı olduğu erken açılışta ya da kesme bağlamında doğrudan yoklanır. Aygıt `Mutex` ile korunur (uyuyabilir),
+//! tek istek uçuşta. Her istek sektör (512 bayt) sınırında ve en çok bir sayfa büyüklüğündedir.
 
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicU16, AtomicU8, AtomicU64, Ordering, fence};
 
 use crate::port::{inb, inl, outb, outl, outw};
-use crate::sync::SpinLock;
+use crate::sync::Mutex;
 use crate::virtqueue::{DESC_NEXT, DESC_WRITE, Queue, REG_QUEUE_NOTIFY, REG_STATUS, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK};
-use crate::{boot, pci, pmm, println};
+use crate::{boot, cpu, pci, pic, pit, pmm, println, scheduler};
 
 pub const SECTOR_SIZE: usize = 512;
 const MAX_TRANSFER: usize = pmm::FRAME_SIZE as usize;
@@ -21,6 +23,8 @@ const REG_CONFIG_CAPACITY: u16 = 0x14;
 const REQUEST_READ: u32 = 0;
 const REQUEST_WRITE: u32 = 1;
 const POLL_LIMIT: u64 = 50_000_000;
+/// Uykuda beklerken zaman aşımı (vuruş): 30 sn.
+const TIMEOUT_TICKS: u64 = 3000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BlockError {
@@ -40,11 +44,48 @@ struct VirtioBlock {
     data_page: u64,
 }
 
-/// Disk aygıtının kesme durum yazmacını okuyarak (temizler) olası bir INTx hattını bırakır. Ağ kartıyla aynı IRQ hattını
-/// paylaşabilir; seviye tetiklemeli hat bırakılmazsa kesme sürekli yinelenirdi.
-pub fn acknowledge_interrupt() {
-    if let Some(device) = DEVICE.lock().as_ref() {
-        unsafe { inb(device.io_base + crate::virtqueue::REG_ISR_STATUS) };
+/// Kesme için (işleyici `DEVICE` kilidini almaz): G/Ç tabanı, PIC IRQ numarası (0 = yok), kesme sayısı, uyuyan istekçi.
+static IO_BASE: AtomicU16 = AtomicU16::new(0);
+static IRQ_LINE: AtomicU8 = AtomicU8::new(0);
+static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+static WAITER: AtomicU64 = AtomicU64::new(0);
+/// Test düğmesi: doğruysa kesmeler açık olsa bile tamamlanma meşgul bekleyerek (yoklayarak) beklenir (`diskstat poll`).
+static FORCE_POLLING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_force_polling(enabled: bool) {
+    FORCE_POLLING.store(enabled, Ordering::Relaxed);
+}
+
+/// Diskin bağlı olduğu PIC IRQ numarası (kesme kullanılabiliyorsa).
+pub fn irq_line() -> Option<u8> {
+    match IRQ_LINE.load(Ordering::Relaxed) {
+        0 => None,
+        line => Some(line),
+    }
+}
+
+pub fn irq_vector() -> Option<u8> {
+    irq_line().map(|line| line + crate::idt::IRQ_BASE)
+}
+
+pub fn interrupt_count() -> u64 {
+    INTERRUPTS.load(Ordering::Relaxed)
+}
+
+/// IRQ işleyicisi: aygıtın kesme durum yazmacını okuyarak (temizler) hattı bırakır ve uyuyan istekçiyi uyandırır. Ağ kartıyla aynı
+/// hattı paylaşabilir (o işleyici de bunu çağırır); seviye tetiklemeli hat bırakılmazsa kesme sürekli yinelenirdi.
+pub fn handle_interrupt() {
+    let base = IO_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let status = unsafe { inb(base + crate::virtqueue::REG_ISR_STATUS) };
+    if status & 1 != 0 {
+        INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+        let waiter = WAITER.load(Ordering::Acquire);
+        if waiter != 0 {
+            scheduler::wake_sleeping(waiter);
+        }
     }
 }
 
@@ -64,7 +105,7 @@ pub fn reset_request_counts() {
 
 unsafe impl Send for VirtioBlock {}
 
-static DEVICE: SpinLock<Option<VirtioBlock>> = SpinLock::new(None);
+static DEVICE: Mutex<Option<VirtioBlock>> = Mutex::new(None);
 
 /// Aygıtı bulup başlatır. Aygıt yoksa `false` döner (disk isteğe bağlıdır).
 pub fn init() -> bool {
@@ -89,7 +130,6 @@ pub fn init() -> bool {
             println!("virtio-blk: kuyruk yok ya da bitisik bellek ayrilamadi");
             return false;
         };
-        queue.suppress_interrupts(); // istekler yoklanarak beklenir; disk kesmesi gerekmez
 
         let (Some(request_page), Some(data_page)) = (pmm::alloc_frame(), pmm::alloc_frame()) else {
             println!("virtio-blk: DMA sayfalari ayrilamadi");
@@ -102,6 +142,12 @@ pub fn init() -> bool {
         let capacity_high = inl(io_base + REG_CONFIG_CAPACITY + 4) as u64;
         let _ = inb(io_base + REG_STATUS);
 
+        let line = device.interrupt_line();
+        IO_BASE.store(io_base, Ordering::Relaxed);
+        if (1..16).contains(&line) {
+            IRQ_LINE.store(line, Ordering::Relaxed);
+            pic::unmask(line);
+        }
         *DEVICE.lock() = Some(VirtioBlock {
             io_base,
             capacity_sectors: capacity_low | (capacity_high << 32),
@@ -114,6 +160,30 @@ pub fn init() -> bool {
 }
 
 impl VirtioBlock {
+    /// Kesmeler açıkken uyur (CPU başka göreve gider; kesme ya da en geç bir vuruş sonra yoklama uyandırır); kapalıyken yoklar.
+    fn wait_for_completion(&mut self) -> Result<(), BlockError> {
+        let started = pit::ticks();
+        let mut spins = 0u64;
+        loop {
+            if self.queue.pop_used().is_some() {
+                return Ok(());
+            }
+            if cpu::interrupts_enabled() && !FORCE_POLLING.load(Ordering::Relaxed) {
+                if pit::ticks().wrapping_sub(started) > TIMEOUT_TICKS {
+                    return Err(BlockError::Timeout);
+                }
+                let queue = &self.queue;
+                scheduler::sleep_unless(1, || queue.has_used());
+            } else {
+                spins += 1;
+                if spins > POLL_LIMIT {
+                    return Err(BlockError::Timeout);
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+
     /// Tek bir okuma/yazma isteğini gönderir ve tamamlanmasını bekler. `buffer` en çok bir sayfadır.
     fn transfer(&mut self, write: bool, sector: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
         if buffer.is_empty() || buffer.len() % SECTOR_SIZE != 0 || buffer.len() > MAX_TRANSFER {
@@ -142,6 +212,7 @@ impl VirtioBlock {
             self.queue.set_descriptor(2, self.request_page + status_offset as u64, 1, DESC_WRITE, 0);
 
             // Kullanılabilir halkaya zincirin başını (0) koy ve aygıta haber ver
+            WAITER.store(scheduler::current_id(), Ordering::Release);
             self.queue.push(0);
             outw(self.io_base + REG_QUEUE_NOTIFY, 0);
             if write {
@@ -151,14 +222,7 @@ impl VirtioBlock {
             }
 
             // Tamamlanma: used halkasına yeni giriş düşer
-            let mut spins = 0;
-            while self.queue.pop_used().is_none() {
-                spins += 1;
-                if spins > POLL_LIMIT {
-                    return Err(BlockError::Timeout);
-                }
-                core::hint::spin_loop();
-            }
+            self.wait_for_completion()?;
             fence(Ordering::SeqCst);
 
             if header.add(status_offset).read_volatile() != 0 {

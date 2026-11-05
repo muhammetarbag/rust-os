@@ -947,6 +947,11 @@ pub fn tcpstats() -> Option<[u32; 5]> {
     Some(data)
 }
 
+/// Diskten gelen kesme sayısı (virtio-blk tamamlanma bildirimleri).
+pub fn diskirq() -> u64 {
+    syscall(413, 0, 0, 0) as u64
+}
+
 pub fn sleep(ticks: u64) {
     syscall(SYS_SLEEP, ticks, 0, 0);
 }
@@ -1017,17 +1022,42 @@ macro_rules! entry {
     };
 }
 
-struct Stdout;
+/// Biçimlenen metni yığın tamponunda toplar ve TEK `write` ile yazar: satırlar başka süreçlerin çıktısıyla parça parça
+/// karışmaz (örneğin kabuğun "[1] 37" satırı yeni doğan çocuğun çıktısıyla bölünmez). 512 baytı aşan çıktı parça parça yazılır.
+struct Stdout {
+    data: [u8; 512],
+    len: usize,
+}
+
+impl Stdout {
+    fn flush(&mut self) {
+        if self.len > 0 {
+            write(1, &self.data[..self.len]);
+            self.len = 0;
+        }
+    }
+}
 
 impl Write for Stdout {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        write(1, s.as_bytes());
+        let mut bytes = s.as_bytes();
+        while !bytes.is_empty() {
+            if self.len == self.data.len() {
+                self.flush();
+            }
+            let take = bytes.len().min(self.data.len() - self.len);
+            self.data[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+            bytes = &bytes[take..];
+        }
         Ok(())
     }
 }
 
 pub fn _print(args: fmt::Arguments) {
-    Stdout.write_fmt(args).ok();
+    let mut out = Stdout { data: [0; 512], len: 0 };
+    out.write_fmt(args).ok();
+    out.flush();
 }
 
 #[macro_export]

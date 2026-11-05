@@ -2,7 +2,7 @@ use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
 use crate::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS};
-use crate::{cpu, keyboard, kstack, pic, pit, port, println, process, scheduler, serial, signal, tty, virtio_net};
+use crate::{blockdev, cpu, keyboard, kstack, pic, pit, port, println, process, scheduler, serial, signal, tty, virtio_net};
 
 const VECTOR_COUNT: usize = 256;
 const STUB_COUNT: usize = 48; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
@@ -247,6 +247,10 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
             virtio_net::handle_interrupt();
             pic::end_of_interrupt(vector as u8);
         }
+        vector if blockdev::irq_vector() == Some(vector as u8) => {
+            blockdev::handle_interrupt();
+            pic::end_of_interrupt(vector as u8);
+        }
         vector if vector < IRQ_BASE as u64 => {
             panic!("ISTISNA {} error_code={:#x}\n{:#x?}", vector, frame.error_code, frame);
         }
@@ -254,6 +258,11 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
             println!("beklenmeyen IRQ vektoru {}", vector);
             pic::end_of_interrupt(vector as u8);
         }
+    }
+
+    // Zamanlayıcı dışı bir kesme (disk, ağ, klavye) bir görevi uyandırdıysa hemen yeniden zamanla (10 ms'lik vuruşu bekleme).
+    if frame.vector != VECTOR_TIMER && frame.vector >= IRQ_BASE as u64 {
+        scheduler::preempt_after_irq();
     }
 
     // Kullanıcı kodu bu kesmeyle bölündüyse, ring 3'e dönmeden önce bekleyen sinyaller uygulanır.

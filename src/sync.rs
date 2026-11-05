@@ -44,6 +44,59 @@ impl<T> SpinLock<T> {
     }
 }
 
+/// Uyuyabilen kilit: tutulurken kesmeler AÇIK kalır, kilit doluysa çağıran görev uyur. Disk G/Ç'si gibi uzun, uyuyan
+/// işlemlerin korunması içindir (ext2 durumu, dosya ofseti). Yalnızca görev bağlamında kullanılır (kesme işleyicisinde ASLA).
+pub struct Mutex<T> {
+    locked: AtomicBool,
+    waiters: crate::waitqueue::WaitQueue,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for Mutex<T> {}
+unsafe impl<T: Send> Send for Mutex<T> {}
+
+impl<T> Mutex<T> {
+    pub const fn new(data: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            waiters: crate::waitqueue::WaitQueue::new(),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, T> {
+        if self.locked.swap(true, Ordering::Acquire) {
+            // Meşgul: boşalana kadar uyu (sinyaller bekleyişi kesmez; kilit kısa süreli bir iç yapıdır)
+            self.waiters.wait_until_uninterruptible(|| !self.locked.swap(true, Ordering::Acquire));
+        }
+        MutexGuard { lock: self }
+    }
+}
+
+pub struct MutexGuard<'a, T> {
+    lock: &'a Mutex<T>,
+}
+
+impl<T> Deref for MutexGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> DerefMut for MutexGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        unsafe { &mut *self.lock.data.get() }
+    }
+}
+
+impl<T> Drop for MutexGuard<'_, T> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+        self.lock.waiters.wake_all();
+    }
+}
+
 pub struct SpinLockGuard<'a, T> {
     lock: &'a SpinLock<T>,
     irq_were_enabled: bool,

@@ -10,7 +10,7 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::blockdev::{self, BlockError, SECTOR_SIZE};
-use crate::sync::SpinLock;
+use crate::sync::Mutex;
 use crate::syscall::{EEXIST, EFBIG, EINVAL, EIO, EISDIR, ENAMETOOLONG, ENOENT, ENOSPC, ENOTDIR, ENOTEMPTY};
 use crate::time;
 use crate::vfs::{Errno, Filesystem, InodeId, Kind, Stat};
@@ -217,7 +217,7 @@ struct State {
 }
 
 pub struct Ext2 {
-    state: SpinLock<State>,
+    state: Mutex<State>,
 }
 
 impl Ext2 {
@@ -284,7 +284,7 @@ impl Ext2 {
                 });
             }
         }
-        Ok(Self { state: SpinLock::new(state) })
+        Ok(Self { state: Mutex::new(state) })
     }
 }
 

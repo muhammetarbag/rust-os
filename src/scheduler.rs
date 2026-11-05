@@ -272,6 +272,10 @@ pub fn init() {
 fn idle_loop() {
     loop {
         cpu::halt();
+        // Bir kesme (disk, ağ) görev uyandırmış olabilir: bir sonraki zamanlayıcı vuruşunu (10 ms) beklemeden çalıştır.
+        cpu::disable_interrupts();
+        schedule();
+        cpu::enable_interrupts();
     }
 }
 
@@ -484,6 +488,18 @@ fn wait_inner(target: Option<u64>, block: bool, untraced: bool) -> Result<Option
 /// Zamanlayıcı kesmesinden çağrılır: süresi dolan göreve başkası geçer.
 pub fn on_tick() {
     if ENABLED.load(Ordering::Acquire) {
+        NEED_RESCHED.store(false, Ordering::Relaxed);
+        schedule();
+    }
+}
+
+/// Bir görev uyandırıldı (kesme ya da başka görev): zamanlayıcı bir sonraki fırsatta çalışmalı.
+static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
+
+/// Zamanlayıcı dışındaki bir kesmeden dönerken çağrılır: kesme bir görevi uyandırdıysa (disk, ağ, klavye), 10 ms'lik bir sonraki vuruşu
+/// beklemeden hemen yeniden zamanlanır. Kesmeler kapalıyken, kesme bağlamında çağrılır (zamanlayıcı kesmesiyle aynı güvenlik).
+pub fn preempt_after_irq() {
+    if ENABLED.load(Ordering::Acquire) && NEED_RESCHED.swap(false, Ordering::Relaxed) {
         schedule();
     }
 }
@@ -539,6 +555,7 @@ pub fn wake_sleeping(id: u64) {
     if let Some(task) = scheduler.tasks.iter_mut().find(|task| task.id == id) {
         if matches!(task.state, State::Sleeping(_)) {
             task.state = State::Ready;
+            NEED_RESCHED.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -881,6 +898,7 @@ pub fn wake(id: u64) {
     if let Some(index) = scheduler.tasks.iter().position(|task| task.id == id) {
         if scheduler.tasks[index].state == State::Blocked {
             scheduler.tasks[index].state = State::Ready;
+            NEED_RESCHED.store(true, Ordering::Relaxed);
         }
     }
 }

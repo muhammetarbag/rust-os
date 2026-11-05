@@ -68,7 +68,7 @@ pub fn handle_interrupt() {
     if base != 0 {
         unsafe { inb(base + REG_ISR_STATUS) };
     }
-    crate::blockdev::acknowledge_interrupt(); // hattı paylaşan disk de bırakılsın
+    crate::blockdev::handle_interrupt(); // hattı paylaşan disk de bırakılsın (ve bekleyeni uyandırılsın)
     INTERRUPTS.fetch_add(1, Ordering::Relaxed);
     crate::net::on_interrupt();
 }
