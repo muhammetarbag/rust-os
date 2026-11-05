@@ -11,6 +11,7 @@ use crate::{boot, cpu, pit, println, vmm};
 
 pub const VECTOR_LAPIC_TIMER: u8 = 48;
 pub const VECTOR_IPI_RESCHED: u8 = 49;
+pub const VECTOR_IPI_TLB: u8 = 50;
 pub const VECTOR_SPURIOUS: u8 = 255;
 
 const REG_TPR: usize = 0x0080;
@@ -131,13 +132,31 @@ pub fn start_timer_ap() {
     }
 }
 
-/// Diğer tüm çekirdeklere (kendisi hariç) yeniden zamanlama IPI'si gönderir.
-pub fn send_resched_ipi() {
+/// Diğer tüm çekirdeklere (kendisi hariç) belirtilen vektörle IPI gönderir.
+pub fn send_ipi_all_excluding_self(vector: u8) {
     let base = LAPIC_VIRT.load(Ordering::Relaxed);
     if base != 0 {
         unsafe {
+            let mut spins = 0u32;
+            while (read(REG_ICR_LOW) & (1 << 12)) != 0 {
+                core::hint::spin_loop();
+                spins += 1;
+                if spins > 1_000_000 {
+                    break;
+                }
+            }
             // Hedef: kendisi hariç hepsi (shorthand 11 = 3 << 18), Assert (1 << 14), Sabit (0)
-            write(REG_ICR_LOW, (0b11 << 18) | (1 << 14) | (VECTOR_IPI_RESCHED as u32));
+            write(REG_ICR_LOW, (0b11 << 18) | (1 << 14) | (vector as u32));
         }
     }
+}
+
+/// Diğer tüm çekirdeklere (kendisi hariç) yeniden zamanlama IPI'si gönderir.
+pub fn send_resched_ipi() {
+    send_ipi_all_excluding_self(VECTOR_IPI_RESCHED);
+}
+
+/// Diğer tüm çekirdeklere (kendisi hariç) TLB geçersizleştirme (shootdown) IPI'si gönderir.
+pub fn send_tlb_ipi() {
+    send_ipi_all_excluding_self(VECTOR_IPI_TLB);
 }

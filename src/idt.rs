@@ -10,6 +10,7 @@ const STUB_COUNT: usize = 64; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
 pub const IRQ_BASE: u8 = 32;
 pub const VECTOR_LAPIC_TIMER: u64 = crate::lapic::VECTOR_LAPIC_TIMER as u64;
 pub const VECTOR_IPI_RESCHED: u64 = crate::lapic::VECTOR_IPI_RESCHED as u64;
+pub const VECTOR_IPI_TLB: u64 = crate::lapic::VECTOR_IPI_TLB as u64;
 const VECTOR_BREAKPOINT: u64 = 3;
 const VECTOR_DOUBLE_FAULT: u64 = 8;
 const VECTOR_GENERAL_PROTECTION: u64 = 13;
@@ -61,16 +62,29 @@ global_asm!(
         push r15
         test byte ptr [rsp + 144], 3
         jz 1f
+        /* Ring 3 kullanici kipinden geldik: cekirdek GS yukle */
         swapgs
-    1:
+        /* TLB shootdown IPI (50) BKL gerektirmez; BKL almak deadlock yaratir */
+        cmp qword ptr [rsp + 120], 50
+        je 3f
         call bkl_lock
         mov rdi, rsp
         cld
         call interrupt_handler
         call bkl_unlock_isr
-        test byte ptr [rsp + 144], 3
-        jz 2f
         swapgs
+        jmp 2f
+    3:
+        mov rdi, rsp
+        cld
+        call interrupt_handler
+        swapgs
+        jmp 2f
+    1:
+        /* Ring 0 cekirdek kipinden geldik: zaten cekirdekteyiz, BKL alma, dogrudan isle */
+        mov rdi, rsp
+        cld
+        call interrupt_handler
     2:
         pop r15
         pop r14
@@ -268,6 +282,10 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
             crate::lapic::eoi();
             scheduler::set_need_resched();
         }
+        VECTOR_IPI_TLB => {
+            crate::lapic::eoi();
+            crate::smp::handle_tlb_ipi();
+        }
         VECTOR_KEYBOARD => {
             let scancode = unsafe { port::inb(0x60) };
             if let Some(character) = keyboard::translate(scancode) {
@@ -299,7 +317,7 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
     }
 
     // Zamanlayıcı dışı bir kesme (disk, ağ, klavye, IPI) bir görevi uyandırdıysa hemen yeniden zamanla.
-    if frame.vector != VECTOR_TIMER && frame.vector != VECTOR_LAPIC_TIMER && frame.vector >= IRQ_BASE as u64 {
+    if frame.vector != VECTOR_TIMER && frame.vector != VECTOR_LAPIC_TIMER && frame.vector != VECTOR_IPI_TLB && frame.vector >= IRQ_BASE as u64 {
         scheduler::preempt_after_irq();
     }
 

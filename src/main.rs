@@ -52,6 +52,7 @@ mod virtio_net;
 mod virtqueue;
 mod vmm;
 mod waitqueue;
+mod workqueue;
 
 use core::arch::asm;
 
@@ -111,6 +112,8 @@ pub extern "C" fn _start() -> ! {
     vfs::start_flusher();
 
     schedtest::run();
+    workqueue::init();
+    workqueue::test();
     usertest::run();
 
     dhcp::wait_until_done();

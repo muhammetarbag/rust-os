@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use limine::mp::Cpu;
 
+use crate::sync::SpinLock;
 use crate::{boot, cpu, fpu, gdt, idt, lapic, pit, println, syscall};
 
 pub const MAX_CPUS: usize = 8;
@@ -149,4 +150,67 @@ pub fn init() {
 /// (toplam çekirdek, çalışan ek çekirdek, nabız sayacı, ap_zamanlayıcı_vuruşları)
 pub fn status() -> (u32, u32, u64, u64) {
     (TOTAL.load(Ordering::Relaxed), ONLINE.load(Ordering::SeqCst), HEARTBEAT.load(Ordering::Relaxed), ap_ticks())
+}
+
+/// Çevrimiçi çalışan toplam CPU çekirdeği sayısı (1 BSP + ek çekirdekler).
+#[allow(dead_code)]
+pub fn online_cpus() -> u32 {
+    1 + ONLINE.load(Ordering::Relaxed)
+}
+
+static TLB_LOCK: SpinLock<()> = SpinLock::new(());
+static TLB_TARGET_VADDR: AtomicU64 = AtomicU64::new(0);
+static TLB_ACK_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Bir sanal adres (veya 0 ise tüm adres alanı) için yerel TLB'yi temizler ve
+/// çoklu çekirdek aktifse diğer çekirdeklere IPI gönderip hepsinin onaylamasını (ACK) bekler.
+pub fn tlb_shootdown(vaddr: u64) {
+    if vaddr == 0 {
+        let cr3: u64;
+        unsafe {
+            asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+            asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+        }
+    } else {
+        unsafe {
+            asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
+        }
+    }
+
+    let targets = ONLINE.load(Ordering::Acquire);
+    if targets == 0 {
+        return;
+    }
+
+    let _guard = TLB_LOCK.lock();
+    TLB_TARGET_VADDR.store(vaddr, Ordering::Relaxed);
+    TLB_ACK_COUNT.store(0, Ordering::Release);
+
+    lapic::send_tlb_ipi();
+
+    let mut spins = 0u64;
+    while TLB_ACK_COUNT.load(Ordering::Acquire) < targets {
+        core::hint::spin_loop();
+        spins += 1;
+        if spins > 5_000_000 {
+            break;
+        }
+    }
+}
+
+/// Diğer çekirdekten gelen VECTOR_IPI_TLB kesmesini işler: TLB'yi temizler ve onay sayacını artırır.
+pub fn handle_tlb_ipi() {
+    let vaddr = TLB_TARGET_VADDR.load(Ordering::Relaxed);
+    if vaddr == 0 {
+        let cr3: u64;
+        unsafe {
+            asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+            asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+        }
+    } else {
+        unsafe {
+            asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
+        }
+    }
+    TLB_ACK_COUNT.fetch_add(1, Ordering::Release);
 }

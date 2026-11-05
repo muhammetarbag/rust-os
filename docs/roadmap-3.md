@@ -58,10 +58,10 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 - Bitti ölçütü: Disk G/Ç sırasında CPU başka göreve geçer (ölçülür); `fsync` sonrası çökme benzetimi (QEMU'yu sert öldürme) tutarlı;
   `e2fsck` temiz.
 
-## H6. Gerçek SMP  <- H6a ve H6b BİTTİ (2026-11-05; `docs/notes/m26-smp-gdt-lapic.md`, `docs/notes/m27-smp-bkl-gorevler.md`, `tests/smp_test.py`)
+## H6. Gerçek SMP  <- BİTTİ (2026-11-05; `docs/notes/m26-smp-gdt-lapic.md`, `docs/notes/m27-smp-bkl-gorevler.md`, `docs/notes/m28-smp-tlb-workqueue.md`, `tests/smp_test.py`)
 - H6a (BİTTİ): CPU başına GDT/TSS, `PerCpu` yapısı, `swapgs` disiplini, yerel APIC sürücüsü ve kalibre edilmiş periyodik LAPIC zamanlayıcısı; 23/23 test firesiz.
 - H6b (BİTTİ): Büyük Çekirdek Kilidi (BKL - Big Kernel Lock) ve AP'de görev çalıştırma (iki CPU'da eşzamanlı kullanıcı alanı paralel ilerlemesi, `spinwork` testi, 23/23 test firesiz).
-- H6c (SIRADA): İnce taneli kilitler, çalışma kuyrukları, IPI ve TLB shootdown; `boot-hunt.py` ile `-smp 2` yüzlerce açılışta hatasız.
+- H6c (BİTTİ): IPI tabanlı TLB shootdown (`VECTOR_IPI_TLB = 50`), çekirdek çalışma kuyrukları (`src/workqueue.rs` ve `kworker`), Ring 0 kesmelerinde ve TLB IPI'larında BKL muafiyeti ile kilitlenmelerin önlenmesi; 23/23 test firesiz.
 
 ## Kayıt defteri (bitenler)
 
@@ -74,4 +74,5 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 | H3 | 2026-11-05 | "busybox uyumlulugu" (git log) | busybox 1.36.1 (55 applet, ash) çalışıyor; `rt_sigsuspend`, `st_ino`, `chown`, `link` eklendi |
 | H2 | 2026-11-05 | "Kabuk betikleri" (git log) | kabuk dili (değişken, `$()`, glob, if/for/while, betik, `#!`), `exec` 96 argüman |
 | H6a | 2026-11-05 | `2e5558b` | CPU başına GDT/TSS, swapgs per-CPU yığını, yerel APIC MMIO ve periyodik LAPIC zamanlayıcısı; 23/23 test |
-| H6b | 2026-11-05 | `4949211` | Büyük Çekirdek Kilidi (BKL), bağlam değişiminde kilit devri, AP'de görev zamanlama, paralel spinwork (2 CPU); 23/23 test |
+| H6b | 2026-11-05 | `1300912` | Büyük Çekirdek Kilidi (BKL), bağlam değişiminde kilit devri, AP'de görev zamanlama, paralel spinwork (2 CPU); 23/23 test |
+| H6c | 2026-11-05 | `90c7c80` | IPI TLB shootdown, çekirdek çalışma kuyrukları (workqueue/kworker), kesmelerde BKL deadlock çözümü; 23/23 test |

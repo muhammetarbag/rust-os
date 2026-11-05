@@ -51,7 +51,7 @@ fn write_cr3(value: u64) {
 }
 
 fn invalidate(virt: u64) {
-    unsafe { asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags)) };
+    crate::smp::tlb_shootdown(virt);
 }
 
 /// Açılıştaki (Limine'in kurduğu) sayfa tablosunu "kernel adres alanı" olarak kaydeder.

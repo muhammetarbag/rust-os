@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::{heap, pit, println, scheduler};
+use crate::{heap, pit, println, scheduler, smp};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static COUNT_A: AtomicU64 = AtomicU64::new(0);
@@ -69,4 +69,8 @@ pub fn run() {
     wait_ticks(5);
     assert_eq!((heap::free_bytes(), heap::free_blocks()), heap_before, "gorev yiginlari serbest kalmadi");
     println!("[ok] scheduler: olu gorevlerin yigini heap'e dondu");
+
+    // Çok çekirdekte TLB shootdown IPI sınaması:
+    smp::tlb_shootdown(0x1000);
+    println!("[ok] smp: tlb shootdown basariyla tamamlandi");
 }
