@@ -34,9 +34,31 @@ const GROUP_DESCRIPTOR_SIZE: usize = 32;
 /// Blok önbelleğinin en büyük boyutu (bayt).
 const CACHE_BYTES: usize = 1024 * 1024;
 
-// Blok önbelleği denetimi ve sayaçları (`diskstat` aracı için). Önbellek yazma-geçişli (write-through) bir
-// okuma önbelleğidir: yazmalar hem diske hem önbelleğe gider, bu yüzden disk her an tutarlıdır (e2fsck, kapanışta kayıp yok).
+// Blok önbelleği denetimi ve sayaçları (`diskstat` aracı için). Önbellek GERİ YAZMALIDIR (write-back): yazmalar yalnızca
+// önbellekte "kirli" işaretlenir; diske `sync` (fsync/sync sistem çağrıları, kapanış, `DIRTY_EXPIRE` sonra arka plan boşaltıcısı)
+// ya da önbellekten atılma sırasında gider. Kirli bloklar blok numarasına göre sıralı ve bitişik olanlar birleştirilerek yazılır.
+// `diskstat wthrough` ile yazma-geçişli kipe dönülür (her yazma hemen diske).
 static CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
+static WRITE_BACK: AtomicBool = AtomicBool::new(true);
+/// Kirli (henüz diske yazılmamış) blok sayısı ve ilk kirlenme anı (vuruş; 0 = temiz).
+static DIRTY_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static DIRTY_SINCE: AtomicU64 = AtomicU64::new(0);
+/// Arka plan boşaltıcısı: ilk kirlenmeden bu kadar vuruş sonra (10 sn) her şey diske yazılır.
+pub const DIRTY_EXPIRE: u64 = 1000;
+
+pub fn set_write_back(enabled: bool) {
+    WRITE_BACK.store(enabled, Ordering::Relaxed);
+}
+
+pub fn dirty_blocks() -> u64 {
+    DIRTY_BLOCKS.load(Ordering::Relaxed)
+}
+
+/// Verilen vuruşta en eski kirli veri `DIRTY_EXPIRE` kadar beklediyse `true`.
+pub fn dirty_expired(now: u64) -> bool {
+    let since = DIRTY_SINCE.load(Ordering::Relaxed);
+    since != 0 && now.wrapping_sub(since) >= DIRTY_EXPIRE
+}
 static CACHE_CLEAR: AtomicBool = AtomicBool::new(false);
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +87,8 @@ struct CachedBlock {
     data: Vec<u8>,
     /// Son kullanım sırası (en küçük olan en eski; dolunca o atılır).
     stamp: u64,
+    /// Önbellekteki kopya diskteninden yeni (henüz yazılmadı).
+    dirty: bool,
 }
 
 struct BlockCache {
@@ -86,11 +110,19 @@ impl BlockCache {
         })
     }
 
-    fn put(&mut self, block: u32, data: &[u8], capacity: usize) {
+    /// Bloğu önbelleğe koyar. `dirty` doğruysa kirli işaretlenir (önceden kirliyse kirli kalır). Dolu önbellekte en eski blok atılır;
+    /// atılan blok KİRLİYSE (blok numarası, veri) olarak döner ve çağıran diske yazmalıdır.
+    fn put(&mut self, block: u32, data: &[u8], capacity: usize, dirty: bool) -> Option<(u32, Vec<u8>)> {
         self.clock += 1;
+        let mut evicted = None;
         if !self.entries.contains_key(&block) && self.entries.len() >= capacity {
             if let Some(oldest) = self.entries.iter().min_by_key(|(_, entry)| entry.stamp).map(|(&key, _)| key) {
-                self.entries.remove(&oldest);
+                if let Some(entry) = self.entries.remove(&oldest) {
+                    if entry.dirty {
+                        DIRTY_BLOCKS.fetch_sub(1, Ordering::Relaxed);
+                        evicted = Some((oldest, entry.data));
+                    }
+                }
             }
         }
         let stamp = self.clock;
@@ -99,15 +131,31 @@ impl BlockCache {
                 entry.data.clear();
                 entry.data.extend_from_slice(data);
                 entry.stamp = stamp;
+                if dirty && !entry.dirty {
+                    entry.dirty = true;
+                    DIRTY_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                }
             }
             None => {
-                self.entries.insert(block, CachedBlock { data: data.to_vec(), stamp });
+                if dirty {
+                    DIRTY_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                }
+                self.entries.insert(block, CachedBlock { data: data.to_vec(), stamp, dirty });
             }
         }
+        if dirty {
+            DIRTY_SINCE.compare_exchange(0, crate::pit::ticks().max(1), Ordering::Relaxed, Ordering::Relaxed).ok();
+        }
+        evicted
     }
 
+    /// Bloğu önbellekten atar (kirliyse veri KAYBOLUR: yalnızca doğrudan diske yazılmış bloklar için).
     fn remove(&mut self, block: u32) {
-        self.entries.remove(&block);
+        if let Some(entry) = self.entries.remove(&block) {
+            if entry.dirty {
+                DIRTY_BLOCKS.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -214,6 +262,8 @@ struct State {
     cache: RefCell<BlockCache>,
     /// Süperbloğun ilk sektörünün bellekteki kopyası (boş sayaçlar güncellenirken diskten yeniden okunmasın).
     superblock_sector: RefCell<Vec<u8>>,
+    /// Süperblok sayaçları bellekte güncellendi ama diske yazılmadı (geri yazma kipi).
+    superblock_dirty: core::cell::Cell<bool>,
 }
 
 pub struct Ext2 {
@@ -263,6 +313,7 @@ impl Ext2 {
             groups: Vec::new(),
             cache: RefCell::new(BlockCache::new()),
             superblock_sector: RefCell::new(superblock[..SECTOR_SIZE].to_vec()),
+            superblock_dirty: core::cell::Cell::new(false),
         };
 
         let table_blocks = (group_count * GROUP_DESCRIPTOR_SIZE).div_ceil(block_size);
@@ -300,6 +351,7 @@ impl State {
     fn read_block(&self, block: u32, buffer: &mut [u8]) -> Result<(), Errno> {
         let cacheable = CACHE_ENABLED.load(Ordering::Relaxed) && buffer.len() == self.block_size;
         if CACHE_CLEAR.swap(false, Ordering::Relaxed) {
+            self.flush_dirty()?; // kirli veri atılmadan önce diske
             self.cache.borrow_mut().entries.clear();
         }
         if cacheable {
@@ -312,20 +364,74 @@ impl State {
         }
         io(blockdev::read(block as u64 * self.sectors_per_block(), buffer))?;
         if cacheable {
-            self.cache.borrow_mut().put(block, buffer, self.cache_capacity());
+            let evicted = self.cache.borrow_mut().put(block, buffer, self.cache_capacity(), false);
+            self.write_evicted(evicted)?;
         }
         Ok(())
     }
 
-    /// Yazma-geçişli: önce diske, sonra önbelleğe (kapalıyken eski kopya atılır ki açılınca bayat veri görünmesin).
+    /// Önbellekten atılan kirli bloğu diske yazar.
+    fn write_evicted(&self, evicted: Option<(u32, Vec<u8>)>) -> Result<(), Errno> {
+        if let Some((block, data)) = evicted {
+            io(blockdev::write(block as u64 * self.sectors_per_block(), &data))?;
+        }
+        Ok(())
+    }
+
+    fn write_back_enabled(&self) -> bool {
+        WRITE_BACK.load(Ordering::Relaxed) && CACHE_ENABLED.load(Ordering::Relaxed)
+    }
+
+    /// Geri yazma kipinde bloğu yalnızca önbellekte kirli işaretler; yazma-geçişli kipte (ya da önbellek kapalıyken) önce diske yazar
+    /// (kapalıyken eski kopya atılır ki açılınca bayat veri görünmesin).
     fn write_block(&self, block: u32, buffer: &[u8]) -> Result<(), Errno> {
+        if self.write_back_enabled() && buffer.len() == self.block_size {
+            let evicted = self.cache.borrow_mut().put(block, buffer, self.cache_capacity(), true);
+            return self.write_evicted(evicted);
+        }
         io(blockdev::write(block as u64 * self.sectors_per_block(), buffer))?;
         let mut cache = self.cache.borrow_mut();
         if CACHE_ENABLED.load(Ordering::Relaxed) && buffer.len() == self.block_size {
-            cache.put(block, buffer, self.cache_capacity());
+            let evicted = cache.put(block, buffer, self.cache_capacity(), false);
+            drop(cache);
+            self.write_evicted(evicted)?;
         } else {
             cache.remove(block);
         }
+        Ok(())
+    }
+
+    /// Kirli blokları (ve bekleyen süperblok sayaçlarını) diske yazar: blok numarasına göre sıralı, bitişik bloklar tek istekte
+    /// (en çok bir aygıt sayfası = 4 KiB) birleştirilir. Sonra hepsi temiz sayılır.
+    fn flush_dirty(&self) -> Result<(), Errno> {
+        let per_request = (blockdev::MAX_TRANSFER_BYTES / self.block_size).max(1);
+        let mut cache = self.cache.borrow_mut();
+        let dirty: Vec<u32> = cache.entries.iter().filter(|(_, entry)| entry.dirty).map(|(&block, _)| block).collect();
+        let mut index = 0;
+        while index < dirty.len() {
+            let mut run = 1;
+            while index + run < dirty.len() && run < per_request && dirty[index + run] == dirty[index] + run as u32 {
+                run += 1;
+            }
+            let mut buffer = Vec::with_capacity(run * self.block_size);
+            for block in &dirty[index..index + run] {
+                buffer.extend_from_slice(&cache.entries[block].data);
+            }
+            io(blockdev::write(dirty[index] as u64 * self.sectors_per_block(), &buffer))?;
+            for block in &dirty[index..index + run] {
+                if let Some(entry) = cache.entries.get_mut(block) {
+                    entry.dirty = false;
+                }
+            }
+            DIRTY_BLOCKS.fetch_sub(run as u64, Ordering::Relaxed);
+            index += run;
+        }
+        drop(cache);
+        if self.superblock_dirty.replace(false) {
+            let sector = self.superblock_sector.borrow();
+            io(blockdev::write((SUPERBLOCK_OFFSET / SECTOR_SIZE) as u64, &sector))?;
+        }
+        DIRTY_SINCE.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -342,7 +448,12 @@ impl State {
             let mut sector = self.superblock_sector.borrow_mut();
             put32(&mut sector, 12, self.free_blocks);
             put32(&mut sector, 16, self.free_inodes);
-            io(blockdev::write(superblock_sector, &sector))?;
+            if self.write_back_enabled() {
+                self.superblock_dirty.set(true); // sync'te yazılır
+                DIRTY_SINCE.compare_exchange(0, crate::pit::ticks().max(1), Ordering::Relaxed, Ordering::Relaxed).ok();
+            } else {
+                io(blockdev::write(superblock_sector, &sector))?;
+            }
         }
         // Süperblok sektörü doğrudan yazıldı: onu içeren blok önbellekte bayat kalmasın
         self.cache.borrow_mut().remove((SUPERBLOCK_OFFSET / self.block_size) as u32);
@@ -1011,6 +1122,10 @@ impl State {
 impl Filesystem for Ext2 {
     fn root(&self) -> InodeId {
         ROOT_INODE as InodeId
+    }
+
+    fn sync(&self) -> Result<(), Errno> {
+        self.state.lock().flush_dirty()
     }
 
     fn lookup(&self, dir: InodeId, name: &str) -> Result<InodeId, Errno> {

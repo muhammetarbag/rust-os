@@ -243,9 +243,14 @@ pub fn sys_ftruncate(fd: u64, size: u64) -> i64 {
 /// `fsync`/`fdatasync`: ext2 her değişikliği anında diske yazdığı için yapılacak bir şey yok; yalnızca tanımlayıcı denetlenir.
 pub fn sys_fsync(fd: u64) -> i64 {
     match scheduler::current_fd(fd as usize) {
-        Some(_) => 0,
+        Some(handle) => handle.sync().map(|()| 0).unwrap_or_else(|error| error),
         None => EBADF,
     }
+}
+
+/// `sync()`: bağlı tüm dosya sistemlerinin bekleyen yazmalarını diske iter.
+pub fn sys_sync() -> i64 {
+    vfs::sync_all().map(|()| 0).unwrap_or_else(|error| error)
 }
 
 const AT_FDCWD: i64 = -100;
@@ -301,11 +306,23 @@ pub fn sys_diskstat(command: u64, buffer: u64) -> i64 {
                 crate::blockdev::reset_request_counts();
                 crate::ext2::reset_cache_stats();
             }
-            2 => crate::ext2::set_cache_enabled(false),
+            2 => {
+                vfs::sync_all()?; // kirli veri önbellek kapanmadan diske
+                crate::ext2::set_cache_enabled(false);
+            }
             3 => crate::ext2::set_cache_enabled(true),
-            4 => crate::ext2::clear_cache(),
+            4 => {
+                vfs::sync_all()?;
+                crate::ext2::clear_cache();
+            }
             5 => crate::blockdev::set_force_polling(true),
             6 => crate::blockdev::set_force_polling(false),
+            7 => {
+                vfs::sync_all()?;
+                crate::ext2::set_write_back(false); // yazma-geçişli kip
+            }
+            8 => crate::ext2::set_write_back(true),
+            9 => vfs::sync_all()?,
             _ => return Err(EINVAL),
         }
         if buffer != 0 {

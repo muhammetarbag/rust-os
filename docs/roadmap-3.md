@@ -53,12 +53,12 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 - DHCP kira yenileme; DNS önbellek, CNAME takibi.
 - Bitti ölçütü: Her biri sayaç ya da zamanla gösterilir (tıkanıklık penceresi evrimi, loopback transferi, yenileme paketi, önbellek isabeti).
 
-## H5. Disk kesmesi ve gerçek fsync  <- SÜRÜYOR (1. kısım, kesmeli disk G/Ç BİTTİ: `docs/notes/m25-disk-kesmesi-fsync.md`; geri yazma + fsync kaldı)
+## H5. Disk kesmesi ve gerçek fsync  <- BİTTİ (2026-11-05; `docs/notes/m25-disk-kesmesi-fsync.md`, `tests/diskirq_test.py`, `tests/writeback_test.py`)
 - virtio-blk tamamlanma kesmesi (yoklama yerine uyuma); isteğe bağlı: ext2 yazma önbelleği (geri yazma) + `fsync`/`sync`.
 - Bitti ölçütü: Disk G/Ç sırasında CPU başka göreve geçer (ölçülür); `fsync` sonrası çökme benzetimi (QEMU'yu sert öldürme) tutarlı;
   `e2fsck` temiz.
 
-## H6. Gerçek SMP
+## H6. Gerçek SMP  <- SIRADA
 - Aşamalar: CPU başına GDT/TSS/IDT ve yerel APIC zamanlayıcı → tek kilitle (büyük çekirdek kilidi) iki CPU'da görev çalıştırma →
   çalışma kuyruğu ve ince taneli kilitler → TLB shootdown.
 - Bitti ölçütü: İki CPU'da aynı anda iki yoğunluk döngüsü gerçekten paralel ilerler (toplam hız ~2x); mevcut tüm testler `-smp 2` ile de
@@ -70,6 +70,7 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 |---|---|---|---|
 | H0 | 2026-11-05 | `3c85608` | `tests/run_all.py` |
 | H1 | 2026-11-05 | `2ad914e` | `poll`/`ppoll`/`select`/`pselect6`, tek süreçli `nc`, fd sınırı 256; 17/17 test |
+| H5 | 2026-11-05 | "Kesmeyle disk G/C..." ve "Geri yazma onbellegi..." (git log) | virtio-blk kesmesi + uyuyabilen Mutex, hemen yeniden zamanlama, ext2 geri yazma + fsync/sync + boşaltıcı; yazma isteği 24 kat az |
 | H4 | 2026-11-05 | "Loopback, TCP Reno..." ve "DHCP kira yenileme, DNS onbellegi" (git log) | loopback, Reno, sıfır pencere düzeltmesi, DHCP yenileme, DNS önbelleği + CNAME; `tcp_test` 360 → 160 sn |
 | H3 | 2026-11-05 | "busybox uyumlulugu" (git log) | busybox 1.36.1 (55 applet, ash) çalışıyor; `rt_sigsuspend`, `st_ino`, `chown`, `link` eklendi |
 | H2 | 2026-11-05 | "Kabuk betikleri" (git log) | kabuk dili (değişken, `$()`, glob, if/for/while, betik, `#!`), `exec` 96 argüman |

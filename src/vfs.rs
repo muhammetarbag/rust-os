@@ -40,6 +40,10 @@ pub struct Stat {
 /// Her dosya sistemi türünün uygulaması gereken arayüz. İşlemler `i-node` numaralarıyla yapılır;
 /// yol çözümleme ve bağlama noktaları bu katmanın dışında (`resolve`) yürür.
 pub trait Filesystem: Send + Sync {
+    /// Bekleyen (önbellekteki) yazmaları kalıcı depolamaya iter. Yazma önbelleği olmayan dosya sistemlerinde yapacak bir şey yoktur.
+    fn sync(&self) -> Result<(), Errno> {
+        Ok(())
+    }
     fn root(&self) -> InodeId;
     fn lookup(&self, dir: InodeId, name: &str) -> Result<InodeId, Errno>;
     fn stat(&self, inode: InodeId) -> Result<Stat, Errno>;
@@ -91,6 +95,32 @@ pub fn init() {
             Err(errno) => println!("disk bagli degil: ext2 baglanamadi (hata {})", errno),
         }
     }
+}
+
+/// Bağlı tüm dosya sistemlerini `sync` eder (`sync` sistem çağrısı, kapanış, arka plan boşaltıcısı). İlk hatayı döndürür.
+pub fn sync_all() -> Result<(), Errno> {
+    let filesystems: Vec<Arc<dyn Filesystem>> = MOUNTS.lock().iter().map(|mount| mount.fs.clone()).collect();
+    let mut result = Ok(());
+    for fs in filesystems {
+        if let Err(error) = fs.sync() {
+            result = result.and(Err(error));
+        }
+    }
+    result
+}
+
+/// Arka plan boşaltıcısı: en eski kirli veri `ext2::DIRTY_EXPIRE` vuruştan (10 sn) uzun beklediyse her şeyi diske yazar.
+fn flusher() {
+    loop {
+        crate::scheduler::sleep(100);
+        if crate::ext2::dirty_expired(crate::pit::ticks()) {
+            let _ = sync_all();
+        }
+    }
+}
+
+pub fn start_flusher() {
+    crate::scheduler::spawn(flusher);
 }
 
 pub fn mount(path: &str, fs: Arc<dyn Filesystem>) {

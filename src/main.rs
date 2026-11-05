@@ -102,6 +102,7 @@ pub extern "C" fn _start() -> ! {
     time::set_tsc_rate(time::rdtsc() - tsc_start, pit::ticks() - tick_start);
     println!("zamanlayici calisiyor: {} tick = 1 saniye", pit::ticks());
     smp::init();
+    vfs::start_flusher();
 
     schedtest::run();
     usertest::run();
@@ -110,6 +111,9 @@ pub extern "C" fn _start() -> ! {
     println!("kabuk baslatiliyor");
     let shell = process::spawn("/bin/sh", &["sh"]).expect("kabuk baslatilamadi");
     let (_, code) = scheduler::wait(Some(shell)).expect("kabuk beklenemedi");
+    if let Err(errno) = vfs::sync_all() {
+        println!("kapanista disk yazilamadi (hata {})", errno);
+    }
     println!("kabuk {} koduyla cikti, sistem kapatiliyor", code);
     cpu::qemu_exit(code as u8)
 }

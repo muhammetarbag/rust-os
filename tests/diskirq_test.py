@@ -32,14 +32,17 @@ def counters(segment):
 
 
 # ---- her istek için bir kesme ----
+# Geri yazma önbelleği yazmaları toplar; burada her yazma isteğini ayrı ayrı görmek için `sync` ve okumalar için önbellek boşaltılır.
 shell.run(b"diskstat clear", ["disk_kesme="])
 before = counters(shell.run(b"diskstat reset", ["disk_kesme="]))
 shell.run(b"cp /bin/tcc /data/t", [])
+shell.run(b"sync", [])
+shell.run(b"diskstat clear", [])
 shell.run(b"sum /data/t", ["bayt=434528"])
 after = counters(shell.run(b"diskstat", ["disk_kesme="]))
 requests = after[0] + after[1]
 interrupts = after[2] - before[2]
-check(f"her disk istegi icin bir kesme geldi ({requests} istek, {interrupts} kesme)", requests > 300 and abs(interrupts - requests) <= 4, f"{before} -> {after}")
+check(f"her disk istegi icin bir kesme geldi ({requests} istek, {interrupts} kesme)", requests > 400 and abs(interrupts - requests) <= 4, f"{before} -> {after}")
 
 
 # ---- G/Ç sırasında CPU başka işe gider ----
@@ -49,11 +52,13 @@ def share(command):
     return int(found.group(2)) if found else None
 
 
+shell.run(b"diskstat wthrough", [])  # her yazma diske gitsin (geri yazma G/Ç bekleyişini gizlerdi)
 irq_share = share(b"iowork 256")
 shell.run(b"sum /data/iowork.bin", ["bayt=262144 toplam=23592960"])  # 256 KiB x 0x5A
 shell.run(b"diskstat poll", [])
 poll_share = share(b"iowork 256")
 shell.run(b"diskstat irq", [])
+shell.run(b"diskstat wback", [])
 check(f"kesme kipinde ebeveyn CPU'nun cogunu aldi (%{irq_share} >= %55)", irq_share is not None and irq_share >= 55)
 check(f"yoklama kipinde (eski davranis) cok azini aldi (%{poll_share} <= %40)", poll_share is not None and poll_share <= 40)
 check("kesme kipi yoklamadan en az 2 kat fazla CPU birakti", irq_share is not None and poll_share is not None and irq_share >= 2 * poll_share)

@@ -12,6 +12,8 @@ use crate::{boot, cpu, pci, pic, pit, pmm, println, scheduler};
 
 pub const SECTOR_SIZE: usize = 512;
 const MAX_TRANSFER: usize = pmm::FRAME_SIZE as usize;
+/// Bir istekte aktarılabilecek en çok bayt (birleştirme için).
+pub const MAX_TRANSFER_BYTES: usize = MAX_TRANSFER;
 
 const VIRTIO_VENDOR: u16 = 0x1AF4;
 const VIRTIO_BLOCK_LEGACY: u16 = 0x1001;

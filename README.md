@@ -62,6 +62,7 @@ python3 -I tests/kstack_test.py  # çekirdek yığını koruma sayfası: taşma 
 python3 -I tests/irq_test.py     # ağ kesmesi: aynı ping kesme açık/kapalı (µs hassasiyetli RTT)
 python3 -I tests/busybox_test.py  # busybox (./tools/build-busybox.sh): 141 satirlik betik ana makineyle ayni, etkilesimli ash
 python3 -I tests/diskirq_test.py  # disk kesmesi: istek başına kesme, G/Ç sırasında CPU başka işe gider (iowork)
+python3 -I tests/writeback_test.py  # ext2 geri yazma: sync/fsync, güç kesintisi benzetimi (SIGKILL), boşaltıcı, birleştirme
 python3 -I tests/smp_test.py     # QEMU -smp 2: ikinci çekirdek çalışıyor (nabız sayacı)
 ```
 

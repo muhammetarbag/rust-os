@@ -947,6 +947,16 @@ pub fn tcpstats() -> Option<[u32; 5]> {
     Some(data)
 }
 
+/// Diske henüz yazılmamış (önbellekte kirli) ext2 blok sayısı.
+pub fn dirty_blocks() -> u64 {
+    syscall(414, 0, 0, 0) as u64
+}
+
+/// `sync()`: bekleyen yazmaları diske iter.
+pub fn sync() -> i64 {
+    syscall(162, 0, 0, 0)
+}
+
 /// Diskten gelen kesme sayısı (virtio-blk tamamlanma bildirimleri).
 pub fn diskirq() -> u64 {
     syscall(413, 0, 0, 0) as u64

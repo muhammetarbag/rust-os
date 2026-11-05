@@ -39,6 +39,10 @@ pub trait Handle: Send + Sync {
     fn set_mtime(&self, _seconds: u64) -> Result<(), Errno> {
         Err(EINVAL)
     }
+    /// `fsync`: bu nesnenin bağlı olduğu dosya sistemindeki bekleyen yazmaları kalıcı yapar (varsayılan: yapacak bir şey yok).
+    fn sync(&self) -> Result<(), Errno> {
+        Ok(())
+    }
     /// Terminal mi? (`isatty`, `ioctl` için)
     fn is_tty(&self) -> bool {
         false
@@ -229,6 +233,10 @@ impl Handle for FileHandle {
 
     fn stat(&self) -> Result<Stat, Errno> {
         self.resolved.stat()
+    }
+
+    fn sync(&self) -> Result<(), Errno> {
+        self.resolved.fs.sync()
     }
 
     fn set_size(&self, size: u64) -> Result<(), Errno> {
