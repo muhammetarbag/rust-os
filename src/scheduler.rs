@@ -14,7 +14,7 @@ use crate::sync::SpinLock;
 use crate::syscall::{self, EINVAL, EPERM, ESRCH, SyscallFrame};
 use crate::vfs::Errno;
 use crate::vmm::AddressSpace;
-use crate::{cpu, pit};
+use crate::{cpu, pit, smp};
 
 const TASKS_RESERVED: usize = 32;
 const BOOT_TASK_ID: u64 = 0;
@@ -58,7 +58,7 @@ unsafe extern "C" {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
-    Running,
+    Running(usize),
     Ready,
     Sleeping(u64),
     /// `wait` içinde bir çocuğun bitmesini bekliyor.
@@ -79,6 +79,8 @@ struct Task {
     aspace: Option<AddressSpace>,
     parent: Option<u64>,
     idle: bool,
+    pinned_cpu: Option<usize>,
+    bkl_depth: u32,
     fds: FdTable,
     cwd: String,
     memory: UserMemory,
@@ -194,13 +196,13 @@ impl UserMemory {
 
 struct Scheduler {
     tasks: Vec<Box<Task>>,
-    current: u64,
+    current: [u64; smp::MAX_CPUS],
     next_id: u64,
 }
 
 static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler {
     tasks: Vec::new(),
-    current: BOOT_TASK_ID,
+    current: [BOOT_TASK_ID; smp::MAX_CPUS],
     next_id: 1,
 });
 
@@ -218,10 +220,15 @@ impl Scheduler {
         self.tasks.iter().position(|task| task.id == id).expect("gorev bulunamadi")
     }
 
-    /// Ölü görevleri (şu an üzerinde çalışılan hariç) listeden çıkarır; yığınları serbest kalır.
+    #[inline]
+    fn current_index(&self, cpu_id: usize) -> usize {
+        self.index_of(self.current[cpu_id])
+    }
+
+    /// Ölü görevleri (şu an herhangi bir CPU'da koşanlar hariç) listeden çıkarır; yığınları serbest kalır.
     fn reap(&mut self) {
-        let current = self.current;
-        self.tasks.retain(|task| task.state != State::Dead || task.id == current);
+        let currents = self.current;
+        self.tasks.retain(|task| task.state != State::Dead || currents.contains(&task.id));
     }
 
     fn add(&mut self, mut task: Task) -> u64 {
@@ -250,13 +257,15 @@ pub fn init() {
         scheduler.tasks.reserve(TASKS_RESERVED);
         scheduler.tasks.push(Box::new(Task {
             id: BOOT_TASK_ID,
-            state: State::Running,
+            state: State::Running(0),
             rsp: 0,
             kernel_stack_top: 0,
             _kernel_stack: None,
             aspace: None,
             parent: None,
             idle: false,
+            pinned_cpu: Some(0),
+            bkl_depth: 1,
             fds: FdTable::with_console(),
             cwd: String::from("/"),
             memory: UserMemory::new(0),
@@ -265,14 +274,46 @@ pub fn init() {
             sig: SignalState::new(),
         }));
     }
-    spawn_thread(idle_loop, true);
+    spawn_thread(idle_loop, true, Some(0));
     ENABLED.store(true, Ordering::Release);
 }
 
-fn idle_loop() {
+/// AP açılışında çağrılır: bu çekirdeğin kendi idle görevini oluşturur ve mevcut görev yapar.
+pub fn init_ap(cpu_id: usize) {
+    let (stack, top) = alloc_stack();
+    let mut scheduler = SCHEDULER.lock();
+    let idle_id = scheduler.add(Task {
+        id: 0,
+        state: State::Running(cpu_id),
+        rsp: 0,
+        kernel_stack_top: top,
+        _kernel_stack: Some(stack),
+        aspace: None,
+        parent: None,
+        idle: true,
+        pinned_cpu: Some(cpu_id),
+        bkl_depth: 0,
+        fds: FdTable::new(),
+        cwd: String::from("/"),
+        memory: UserMemory::new(0),
+        fpu: FpuState::new_default(),
+        pgid: 0,
+        sig: SignalState::new(),
+    });
+    scheduler.current[cpu_id] = idle_id;
+    drop(scheduler);
+    syscall::set_kernel_stack(top);
+    unsafe {
+        smp::PER_CPU[cpu_id].current_task_id = idle_id;
+    }
+}
+
+pub fn idle_loop() {
     loop {
-        cpu::halt();
-        // Bir kesme (disk, ağ) görev uyandırmış olabilir: bir sonraki zamanlayıcı vuruşunu (10 ms) beklemeden çalıştır.
+        smp::record_heartbeat();
+        unsafe {
+            core::arch::asm!("sti; hlt", options(nomem, nostack));
+        }
         cpu::disable_interrupts();
         schedule();
         cpu::enable_interrupts();
@@ -280,10 +321,10 @@ fn idle_loop() {
 }
 
 pub fn spawn(entry: fn()) -> u64 {
-    spawn_thread(entry, false)
+    spawn_thread(entry, false, None)
 }
 
-fn spawn_thread(entry: fn(), idle: bool) -> u64 {
+fn spawn_thread(entry: fn(), idle: bool, pinned_cpu: Option<usize>) -> u64 {
     let (stack, top) = alloc_stack();
     let rsp = top - 7 * 8;
     // switch_context'in geri yükleyeceği sıra: r15, r14, r13, r12, rbx, rbp, dönüş adresi.
@@ -291,7 +332,7 @@ fn spawn_thread(entry: fn(), idle: bool) -> u64 {
     let frame = [0, 0, 0, entry as usize as u64, 0, 0, task_trampoline as *const () as usize as u64];
     unsafe { core::ptr::copy_nonoverlapping(frame.as_ptr(), rsp as *mut u64, frame.len()) };
 
-    SCHEDULER.lock().add(Task {
+    let id = SCHEDULER.lock().add(Task {
         id: 0,
         state: State::Ready,
         rsp,
@@ -300,13 +341,17 @@ fn spawn_thread(entry: fn(), idle: bool) -> u64 {
         aspace: None,
         parent: None,
         idle,
+        pinned_cpu,
+        bkl_depth: 0,
         fds: FdTable::new(),
         cwd: String::from("/"),
         memory: UserMemory::new(0),
         fpu: FpuState::new_default(),
         pgid: 0,
         sig: SignalState::new(),
-    })
+    });
+    crate::lapic::send_resched_ipi();
+    id
 }
 
 /// Ring 3'te `frame` bağlamıyla başlayacak bir süreç görevi oluşturur. Görev ilk
@@ -316,7 +361,7 @@ pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame
     let (stack, top) = alloc_stack();
     let frame_address = top - size_of::<SyscallFrame>() as u64;
     let rsp = frame_address - 7 * 8;
-    let switch_frame = [0, 0, 0, 0, 0, 0, syscall::syscall_exit_path as *const () as usize as u64];
+    let switch_frame = [0, 0, 0, 0, 0, 0, syscall::user_start as *const () as usize as u64];
     unsafe {
         core::ptr::write(frame_address as *mut SyscallFrame, frame);
         core::ptr::copy_nonoverlapping(switch_frame.as_ptr(), rsp as *mut u64, switch_frame.len());
@@ -326,7 +371,7 @@ pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame
     let sig = parent
         .and_then(|parent| scheduler.tasks.iter().find(|task| task.id == parent))
         .map_or_else(SignalState::new, |task| task.sig.fork_copy());
-    scheduler.add(Task {
+    let id = scheduler.add(Task {
         id: 0,
         state: State::Ready,
         rsp,
@@ -335,13 +380,18 @@ pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame
         aspace: Some(aspace),
         parent,
         idle: false,
+        pinned_cpu: None,
+        bkl_depth: 1,
         fds,
         cwd,
         memory,
         fpu: FpuState::new_default(),
         pgid,
         sig,
-    })
+    });
+    drop(scheduler);
+    crate::lapic::send_resched_ipi();
+    id
 }
 
 #[unsafe(no_mangle)]
@@ -355,9 +405,10 @@ extern "C" fn task_start(entry: usize) -> ! {
 /// Çekirdek thread'inin sonu. Yığını sonraki zamanlama turunda serbest kalır.
 pub fn exit() -> ! {
     cpu::disable_interrupts();
+    let cpu_id = smp::current_cpu_id();
     {
         let mut scheduler = SCHEDULER.lock();
-        let index = scheduler.index_of(scheduler.current);
+        let index = scheduler.current_index(cpu_id);
         scheduler.tasks[index].state = State::Dead;
     }
     schedule();
@@ -368,18 +419,19 @@ pub fn exit() -> ! {
 /// çıkış kodunu ebeveyn için saklar ve ebeveyni uyandırır.
 pub fn exit_process(code: i32) -> ! {
     cpu::disable_interrupts();
+    let cpu_id = smp::current_cpu_id();
     // Açık dosyaları kilit dışında bırakıyoruz: bir nesnenin son referansı düşerken
     // (ör. boru ucu) başka görevleri uyandırması gerekebilir.
     let open_files = {
         let mut scheduler = SCHEDULER.lock();
-        let index = scheduler.index_of(scheduler.current);
+        let index = scheduler.current_index(cpu_id);
         core::mem::take(&mut scheduler.tasks[index].fds)
     };
     drop(open_files);
     {
         let mut scheduler = SCHEDULER.lock();
-        let me = scheduler.current;
-        let index = scheduler.index_of(me);
+        let me = scheduler.current[cpu_id];
+        let index = scheduler.current_index(cpu_id);
 
         // Kendi adres alanımızı yok etmeden önce kernel adres alanına geçmeliyiz.
         let aspace = scheduler.tasks[index].aspace.take();
@@ -403,6 +455,7 @@ pub fn exit_process(code: i32) -> ! {
                 let parent_index = scheduler.index_of(parent);
                 if scheduler.tasks[parent_index].state == State::Blocked {
                     scheduler.tasks[parent_index].state = State::Ready;
+                    crate::lapic::send_resched_ipi();
                 }
                 deliver(&mut scheduler.tasks[parent_index], SIGCHLD);
             }
@@ -434,12 +487,12 @@ pub fn wait_event(target: Option<u64>, block: bool, untraced: bool) -> Result<Op
 }
 
 fn wait_inner(target: Option<u64>, block: bool, untraced: bool) -> Result<Option<(u64, ChildEvent)>, WaitError> {
+    let me = current_id();
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::disable_interrupts();
     let result = loop {
         {
             let mut scheduler = SCHEDULER.lock();
-            let me = scheduler.current;
             let mut has_child = false;
             let mut finished = None;
             let mut stopped = None;
@@ -471,7 +524,8 @@ fn wait_inner(target: Option<u64>, block: bool, untraced: bool) -> Result<Option
             if !block {
                 break Ok(None);
             }
-            let index = scheduler.index_of(me);
+            let cpu_id = smp::current_cpu_id();
+            let index = scheduler.current_index(cpu_id);
             if scheduler.tasks[index].sig.deliverable() {
                 break Err(WaitError::Interrupted);
             }
@@ -488,29 +542,37 @@ fn wait_inner(target: Option<u64>, block: bool, untraced: bool) -> Result<Option
 /// Zamanlayıcı kesmesinden çağrılır: süresi dolan göreve başkası geçer.
 pub fn on_tick() {
     if ENABLED.load(Ordering::Acquire) {
-        NEED_RESCHED.store(false, Ordering::Relaxed);
+        let cpu_id = smp::current_cpu_id();
+        NEED_RESCHED[cpu_id].store(false, Ordering::Relaxed);
         schedule();
     }
 }
 
-/// Bir görev uyandırıldı (kesme ya da başka görev): zamanlayıcı bir sonraki fırsatta çalışmalı.
-static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
+/// Her CPU için bir yeniden zamanlama bayrağı (kesme ya da başka görev uyandırdı).
+static NEED_RESCHED: [AtomicBool; smp::MAX_CPUS] = [const { AtomicBool::new(false) }; smp::MAX_CPUS];
 
-/// Zamanlayıcı dışındaki bir kesmeden dönerken çağrılır: kesme bir görevi uyandırdıysa (disk, ağ, klavye), 10 ms'lik bir sonraki vuruşu
+pub fn set_need_resched() {
+    let cpu_id = smp::current_cpu_id();
+    NEED_RESCHED[cpu_id].store(true, Ordering::Relaxed);
+}
+
+/// Zamanlayıcı dışındaki bir kesmeden dönerken çağrılır: kesme bir görevi uyandırdıysa (disk, ağ, klavye, IPI), 10 ms'lik bir sonraki vuruşu
 /// beklemeden hemen yeniden zamanlanır. Kesmeler kapalıyken, kesme bağlamında çağrılır (zamanlayıcı kesmesiyle aynı güvenlik).
 pub fn preempt_after_irq() {
-    if ENABLED.load(Ordering::Acquire) && NEED_RESCHED.swap(false, Ordering::Relaxed) {
+    let cpu_id = smp::current_cpu_id();
+    if ENABLED.load(Ordering::Acquire) && NEED_RESCHED[cpu_id].swap(false, Ordering::Relaxed) {
         schedule();
     }
 }
 
 /// Mevcut görevi `ticks` zamanlayıcı vuruşu boyunca uyutur.
 pub fn sleep(ticks: u64) {
+    let cpu_id = smp::current_cpu_id();
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::disable_interrupts();
     {
         let mut scheduler = SCHEDULER.lock();
-        let index = scheduler.index_of(scheduler.current);
+        let index = scheduler.current_index(cpu_id);
         if scheduler.tasks[index].sig.deliverable() {
             drop(scheduler);
             if interrupts_were_enabled {
@@ -529,11 +591,12 @@ pub fn sleep(ticks: u64) {
 /// Koşul doğruysa hiç uyumaz; değilse `sleep(ticks)` gibi uyur. Koşul kesmeler kapalıyken değerlendirilir: koşulu
 /// kuran bir kesme ile uykuya dalma arasında yarış olmaz (uyandırma kaybolmaz).
 pub fn sleep_unless(ticks: u64, skip: impl Fn() -> bool) {
+    let cpu_id = smp::current_cpu_id();
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::disable_interrupts();
     {
         let mut scheduler = SCHEDULER.lock();
-        let index = scheduler.index_of(scheduler.current);
+        let index = scheduler.current_index(cpu_id);
         if skip() || scheduler.tasks[index].sig.deliverable() {
             drop(scheduler);
             if interrupts_were_enabled {
@@ -555,25 +618,29 @@ pub fn wake_sleeping(id: u64) {
     if let Some(task) = scheduler.tasks.iter_mut().find(|task| task.id == id) {
         if matches!(task.state, State::Sleeping(_)) {
             task.state = State::Ready;
-            NEED_RESCHED.store(true, Ordering::Relaxed);
+            set_need_resched();
+            crate::lapic::send_resched_ipi();
         }
     }
 }
 
 pub fn current_id() -> u64 {
-    SCHEDULER.lock().current
+    let cpu_id = smp::current_cpu_id();
+    SCHEDULER.lock().current[cpu_id]
 }
 
 pub fn current_pgid() -> u64 {
+    let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].pgid
 }
 
 /// `pid` (0 = çağıran) sürecinin grubunu `pgid` (0 = pid'in kendisi) yapar. Yalnızca kendisi ya da çocuğu için.
 pub fn set_pgid(pid: u64, pgid: u64) -> Result<(), Errno> {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let me = scheduler.current;
+    let me = scheduler.current[cpu_id];
     let target = if pid == 0 { me } else { pid };
     let Some(index) = scheduler.tasks.iter().position(|task| task.id == target && task.state != State::Dead) else {
         return Err(ESRCH);
@@ -644,16 +711,18 @@ pub fn send_signal_group(pgid: u64, signal: i32) -> usize {
 
 /// Maskelenmemiş, teslim edilmeyi bekleyen bir sinyal var mı? Bekleyen çağrılar bunu görünce `EINTR` ile erken döner.
 pub fn has_pending_signal() -> bool {
+    let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].sig.deliverable()
 }
 
 /// Bekleyen en küçük numaralı (maskelenmemiş) sinyali alır ve bekleyenlerden siler:
 /// (sinyal, eylemi, hata adresi, şimdiki maske).
 pub fn take_pending_signal() -> Option<(i32, SigAction, u64, u64)> {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     let sig = &mut scheduler.tasks[index].sig;
     let ready = sig.pending & !sig.blocked;
     if ready == 0 {
@@ -666,8 +735,9 @@ pub fn take_pending_signal() -> Option<(i32, SigAction, u64, u64)> {
 
 /// `sigsuspend`: maskeyi geçici olarak `temp` yapar; özgün maske teslimata kadar saklanır.
 pub fn begin_suspend(temp: u64) {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     let sig = &mut scheduler.tasks[index].sig;
     if sig.saved_mask.is_none() {
         sig.saved_mask = Some(sig.blocked);
@@ -678,8 +748,9 @@ pub fn begin_suspend(temp: u64) {
 /// Sinyal teslimi bitti. `handled`: işleyici çağrılıyor, çerçeve özgün maskeyi taşıyor (`sigreturn` geri yükler);
 /// değilse (sinyal yok sayıldı) özgün maske hemen geri yüklenir.
 pub fn end_suspend(handled: bool) {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     let sig = &mut scheduler.tasks[index].sig;
     if let Some(saved) = sig.saved_mask.take() {
         if !handled {
@@ -690,8 +761,9 @@ pub fn end_suspend(handled: bool) {
 
 /// İşleyici çağrılırken: işleyicinin maskesi ve (SA_NODEFER yoksa) sinyalin kendisi bloklanır; SA_RESETHAND varsa varsayılana dönülür.
 pub fn enter_handler(signal: i32, nodefer: bool, resethand: bool) {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     let sig = &mut scheduler.tasks[index].sig;
     let action = sig.actions[signal as usize];
     sig.blocked |= action.mask;
@@ -705,15 +777,17 @@ pub fn enter_handler(signal: i32, nodefer: bool, resethand: bool) {
 }
 
 pub fn signal_mask() -> u64 {
+    let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].sig.blocked
 }
 
 /// `how`: 0 SIG_BLOCK, 1 SIG_UNBLOCK, 2 SIG_SETMASK. Önceki maskeyi döndürür.
 pub fn change_signal_mask(how: u64, set: u64) -> Result<u64, Errno> {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     let sig = &mut scheduler.tasks[index].sig;
     let old = sig.blocked;
     sig.blocked = match how {
@@ -730,8 +804,9 @@ pub fn change_signal_action(signal: i32, new: Option<SigAction>) -> Result<SigAc
     if !(1..=MAX_SIGNAL).contains(&signal) || (new.is_some() && (signal == SIGKILL || signal == SIGSTOP)) {
         return Err(EINVAL);
     }
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     let sig = &mut scheduler.tasks[index].sig;
     let old = sig.actions[signal as usize];
     if let Some(action) = new {
@@ -746,8 +821,9 @@ pub fn change_signal_action(signal: i32, new: Option<SigAction>) -> Result<SigAc
 
 /// `exec`: yakalanan sinyaller varsayılana döner, yok sayılanlar öyle kalır; bekleyenler ve alarm korunur.
 pub fn reset_signals_on_exec() {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     for action in scheduler.tasks[index].sig.actions.iter_mut() {
         if action.handler != SIG_IGN {
             *action = SigAction::default();
@@ -758,9 +834,10 @@ pub fn reset_signals_on_exec() {
 /// `setitimer(ITIMER_REAL)`: `value` vuruş sonra SIGALRM, sonra her `interval` vuruşta (0 = tek sefer; `value` 0 = iptal).
 /// Önceki (kalan vuruş, aralık) değerini döndürür.
 pub fn set_timer(value: u64, interval: u64) -> (u64, u64) {
+    let cpu_id = smp::current_cpu_id();
     let now = pit::ticks();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     let sig = &mut scheduler.tasks[index].sig;
     let old = (sig.alarm_at.map_or(0, |at| at.saturating_sub(now)), sig.alarm_interval);
     sig.alarm_at = if value == 0 { None } else { Some(now + value) };
@@ -771,8 +848,9 @@ pub fn set_timer(value: u64, interval: u64) -> (u64, u64) {
 /// Ring 3'te oluşan bir hata için sinyal ister. Kullanıcı bir işleyici kurmuşsa (ve sinyal maskeli değilse)
 /// `true` döner: sinyal bekleyen yapılır, hata adresi siginfo'ya konur. Aksi halde `false` (çağıran süreci sonlandırır).
 pub fn raise_fault_signal(signal: i32, address: u64) -> bool {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     let sig = &mut scheduler.tasks[index].sig;
     if sig.actions[signal as usize].handler <= SIG_IGN || sig.blocked & signal_bit(signal) != 0 {
         return false;
@@ -784,19 +862,21 @@ pub fn raise_fault_signal(signal: i32, address: u64) -> bool {
 
 /// Çağıran sürece (örn. kırık boruya yazan sürece) sinyal gönderir.
 pub fn raise_signal_self(signal: i32) {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     deliver(&mut scheduler.tasks[index], signal);
 }
 
 /// Çağıran süreci `signal` ile durdurur; SIGCONT (ya da SIGKILL) gelene kadar bekler. Ebeveyn uyandırılır
 /// (`wait4(WUNTRACED)` bekliyor olabilir).
 pub fn stop_current(signal: i32) {
+    let cpu_id = smp::current_cpu_id();
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::disable_interrupts();
     {
         let mut scheduler = SCHEDULER.lock();
-        let index = scheduler.index_of(scheduler.current);
+        let index = scheduler.current_index(cpu_id);
         scheduler.tasks[index].state = State::Stopped;
         scheduler.tasks[index].sig.stop_signal = signal;
         scheduler.tasks[index].sig.stop_reported = false;
@@ -804,6 +884,7 @@ pub fn stop_current(signal: i32) {
             if let Some(parent_index) = scheduler.tasks.iter().position(|task| task.id == parent) {
                 if scheduler.tasks[parent_index].state == State::Blocked {
                     scheduler.tasks[parent_index].state = State::Ready;
+                    crate::lapic::send_resched_ipi();
                 }
             }
         }
@@ -815,28 +896,32 @@ pub fn stop_current(signal: i32) {
 }
 
 pub fn current_fd(fd: usize) -> Option<Arc<dyn Handle>> {
+    let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].fds.get(fd)
 }
 
 pub fn fd_insert(handle: Arc<dyn Handle>) -> Result<usize, Errno> {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].fds.insert(handle)
 }
 
 /// Kapatılan nesne döndürülür; son referansın kilit dışında bırakılması çağırana ait.
 pub fn fd_close(fd: usize) -> Result<Arc<dyn Handle>, Errno> {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].fds.close(fd)
 }
 
 pub fn fd_dup2(old: usize, new: usize) -> Result<(), Errno> {
+    let cpu_id = smp::current_cpu_id();
     let replaced = {
         let mut scheduler = SCHEDULER.lock();
-        let index = scheduler.index_of(scheduler.current);
+        let index = scheduler.current_index(cpu_id);
         scheduler.tasks[index].fds.dup2(old, new)?
     };
     drop(replaced);
@@ -844,26 +929,30 @@ pub fn fd_dup2(old: usize, new: usize) -> Result<(), Errno> {
 }
 
 pub fn current_memory() -> UserMemory {
+    let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].memory
 }
 
 pub fn set_memory(memory: UserMemory) {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].memory = memory;
 }
 
 pub fn current_cwd() -> String {
+    let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].cwd.clone()
 }
 
 pub fn set_cwd(cwd: String) {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].cwd = cwd;
 }
 
@@ -884,9 +973,10 @@ pub fn absolute_path(path: &str) -> String {
 /// çağrılmalı; uyandığında koşulu yeniden denetlemek çağırana aittir.
 pub fn block_current() {
     debug_assert!(!cpu::interrupts_enabled());
+    let cpu_id = smp::current_cpu_id();
     {
         let mut scheduler = SCHEDULER.lock();
-        let index = scheduler.index_of(scheduler.current);
+        let index = scheduler.current_index(cpu_id);
         scheduler.tasks[index].state = State::Blocked;
     }
     schedule();
@@ -898,29 +988,33 @@ pub fn wake(id: u64) {
     if let Some(index) = scheduler.tasks.iter().position(|task| task.id == id) {
         if scheduler.tasks[index].state == State::Blocked {
             scheduler.tasks[index].state = State::Ready;
-            NEED_RESCHED.store(true, Ordering::Relaxed);
+            set_need_resched();
+            crate::lapic::send_resched_ipi();
         }
     }
 }
 
 /// `fork` için: çağıran sürecin tanımlayıcı tablosunun kopyası (nesneler paylaşılır).
 pub fn current_fds() -> FdTable {
+    let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].fds.clone()
 }
 
 pub fn current_aspace() -> Option<AddressSpace> {
+    let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     scheduler.tasks[index].aspace
 }
 
 /// `exec` için: mevcut sürecin adres alanını değiştirir ve eskisini döndürür.
 /// Yeni adres alanı hemen aktifleşir; eskisi çağıran tarafından yok edilmelidir.
 pub fn replace_aspace(new: AddressSpace) -> Option<AddressSpace> {
+    let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.index_of(scheduler.current);
+    let index = scheduler.current_index(cpu_id);
     new.activate();
     scheduler.tasks[index].aspace.replace(new)
 }
@@ -934,6 +1028,7 @@ pub fn live_tasks() -> usize {
 /// bağlam değişiminden önce bırakılır, çünkü yeni görev aynı kilidi isteyebilir.
 fn schedule() {
     debug_assert!(!cpu::interrupts_enabled());
+    let cpu_id = smp::current_cpu_id();
     let now = pit::ticks();
     let switch = {
         let mut scheduler = SCHEDULER.lock();
@@ -951,14 +1046,15 @@ fn schedule() {
         }
 
         let count = scheduler.tasks.len();
-        let current_index = scheduler.index_of(scheduler.current);
+        let current_index = scheduler.current_index(cpu_id);
         let mut next_index = None;
-        // Önce boşta olmayan görevler; hiçbiri hazır değilse boşta görevi.
+        // Önce normal (boşta olmayan) görevler; hiçbiri hazır değilse bu CPU'nun boşta görevi.
         'search: for idle_pass in [false, true] {
             for offset in 1..=count {
                 let index = (current_index + offset) % count;
                 let task = &scheduler.tasks[index];
-                if task.idle == idle_pass && matches!(task.state, State::Ready | State::Running) {
+                let cpu_matches = task.pinned_cpu.is_none_or(|p| p == cpu_id);
+                if task.idle == idle_pass && cpu_matches && (task.state == State::Ready || task.state == State::Running(cpu_id)) {
                     next_index = Some(index);
                     break 'search;
                 }
@@ -967,14 +1063,25 @@ fn schedule() {
         let next_index = next_index.expect("calistirilabilir gorev yok");
 
         if next_index == current_index {
-            scheduler.tasks[current_index].state = State::Running;
+            scheduler.tasks[current_index].state = State::Running(cpu_id);
             None
         } else {
-            if scheduler.tasks[current_index].state == State::Running {
+            let prev_bkl = unsafe { smp::PER_CPU[cpu_id].bkl_depth };
+            scheduler.tasks[current_index].bkl_depth = prev_bkl;
+
+            let next_bkl = scheduler.tasks[next_index].bkl_depth;
+            unsafe {
+                smp::PER_CPU[cpu_id].bkl_depth = next_bkl;
+            }
+
+            if scheduler.tasks[current_index].state == State::Running(cpu_id) {
                 scheduler.tasks[current_index].state = State::Ready;
             }
-            scheduler.tasks[next_index].state = State::Running;
-            scheduler.current = scheduler.tasks[next_index].id;
+            scheduler.tasks[next_index].state = State::Running(cpu_id);
+            scheduler.current[cpu_id] = scheduler.tasks[next_index].id;
+            unsafe {
+                smp::PER_CPU[cpu_id].current_task_id = scheduler.tasks[next_index].id;
+            }
 
             // Yeni görevin adres alanı ve ring 3'ten dönüş yığını. Kernel yarısı tüm
             // adres alanlarında aynı olduğundan şu anki yığında çalışmaya devam edebiliriz.
@@ -998,10 +1105,18 @@ fn schedule() {
 
             let old_rsp = &raw mut scheduler.tasks[current_index].rsp;
             let new_rsp = scheduler.tasks[next_index].rsp;
-            Some((old_rsp, new_rsp))
+            Some((old_rsp, new_rsp, prev_bkl, next_bkl))
         }
     };
-    if let Some((old_rsp, new_rsp)) = switch {
+    if let Some((old_rsp, new_rsp, prev_bkl, _next_bkl)) = switch {
+        if prev_bkl > 0 {
+            crate::bkl::BKL.raw_unlock_tagged("schedule");
+        }
         unsafe { switch_context(old_rsp, new_rsp) };
+        let cpu_id = smp::current_cpu_id();
+        let cur_bkl = unsafe { smp::PER_CPU[cpu_id].bkl_depth };
+        if cur_bkl > 0 {
+            crate::bkl::BKL.raw_lock_tagged("schedule");
+        }
     }
 }

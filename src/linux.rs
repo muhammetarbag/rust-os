@@ -41,6 +41,7 @@ const SYS_DISKIRQ: u64 = 413;
 const SYS_DIRTY: u64 = 414;
 const SYS_SYNC: u64 = 162;
 const SYS_SYNCFS: u64 = 306;
+const SYS_GETCPU: u64 = 309;
 const SYS_SOCKET: u64 = 41;
 const SYS_SENDTO: u64 = 44;
 const SYS_RECVFROM: u64 = 45;
@@ -525,6 +526,19 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         }
         SYS_TCSETPGRP => {
             tty::set_foreground(a);
+            0
+        }
+        SYS_GETCPU => {
+            let cpu_id = crate::smp::current_cpu_id() as u32;
+            if a != 0 && process::copy_to_user(a, &cpu_id.to_le_bytes()).is_none() {
+                return EFAULT;
+            }
+            if b != 0 {
+                let node: u32 = 0;
+                if process::copy_to_user(b, &node.to_le_bytes()).is_none() {
+                    return EFAULT;
+                }
+            }
             0
         }
         SYS_SET_TID_ADDRESS | SYS_GETTID => scheduler::current_id() as i64,

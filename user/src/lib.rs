@@ -20,6 +20,7 @@ pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_WAIT4: u64 = 61;
 pub const SYS_KILL: u64 = 62;
+pub const SYS_GETCPU: u64 = 309;
 pub const SYS_SETPGID: u64 = 109;
 pub const SYS_TCSETPGRP: u64 = 402;
 pub const SYS_MEMINFO: u64 = 403;
@@ -838,6 +839,16 @@ pub fn exit(code: i32) -> ! {
 
 pub fn getpid() -> u64 {
     syscall(SYS_GETPID, 0, 0, 0) as u64
+}
+
+/// Bu sürecin şu anda çalıştığı CPU numarasını döndürür (SYS_GETCPU).
+pub fn getcpu() -> Option<u32> {
+    let mut cpu: u32 = 0;
+    if syscall(SYS_GETCPU, &raw mut cpu as u64, 0, 0) == 0 {
+        Some(cpu)
+    } else {
+        None
+    }
 }
 
 /// Çocukta 0, ebeveynde çocuğun pid'ini döndürür.

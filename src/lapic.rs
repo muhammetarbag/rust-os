@@ -10,11 +10,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::{boot, cpu, pit, println, vmm};
 
 pub const VECTOR_LAPIC_TIMER: u8 = 48;
+pub const VECTOR_IPI_RESCHED: u8 = 49;
 pub const VECTOR_SPURIOUS: u8 = 255;
 
 const REG_TPR: usize = 0x0080;
 const REG_EOI: usize = 0x00B0;
 const REG_SVR: usize = 0x00F0;
+const REG_ICR_LOW: usize = 0x0300;
 const REG_LVT_TIMER: usize = 0x0320;
 const REG_TIMER_INIT: usize = 0x0380;
 const REG_TIMER_CURR: usize = 0x0390;
@@ -126,5 +128,16 @@ pub fn start_timer_ap() {
     let ticks = TIMER_TICKS_10MS.load(Ordering::Acquire);
     if ticks > 0 {
         start_timer(ticks);
+    }
+}
+
+/// Diğer tüm çekirdeklere (kendisi hariç) yeniden zamanlama IPI'si gönderir.
+pub fn send_resched_ipi() {
+    let base = LAPIC_VIRT.load(Ordering::Relaxed);
+    if base != 0 {
+        unsafe {
+            // Hedef: kendisi hariç hepsi (shorthand 11 = 3 << 18), Assert (1 << 14), Sabit (0)
+            write(REG_ICR_LOW, (0b11 << 18) | (1 << 14) | (VECTOR_IPI_RESCHED as u32));
+        }
     }
 }

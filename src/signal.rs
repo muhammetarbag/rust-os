@@ -142,6 +142,7 @@ global_asm!(
     signal_return_asm:
         cli
         mov rsp, rdi
+        call bkl_unlock_signal
         pop r15
         pop r14
         pop r13

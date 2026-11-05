@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::{cpu, heap, pit, println, scheduler};
+use crate::{heap, pit, println, scheduler};
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static COUNT_A: AtomicU64 = AtomicU64::new(0);
@@ -27,17 +27,14 @@ fn sleeper() {
 }
 
 fn wait_ticks(ticks: u64) {
-    let start = pit::ticks();
-    while pit::ticks() - start < ticks {
-        cpu::halt();
-    }
+    scheduler::sleep(ticks);
 }
 
 fn wait_until(limit_ticks: u64, condition: impl Fn() -> bool) {
     let start = pit::ticks();
     while !condition() {
         assert!(pit::ticks() - start < limit_ticks, "zaman asimi");
-        cpu::halt();
+        scheduler::sleep(1);
     }
 }
 

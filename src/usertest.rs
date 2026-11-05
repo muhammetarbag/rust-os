@@ -1,5 +1,5 @@
-use crate::{cpu, syscall};
-use crate::{pit, pmm, println, process, scheduler, vfs};
+use crate::syscall;
+use crate::{pmm, println, process, scheduler, vfs};
 
 fn run_program(path: &str) -> i32 {
     let pid = process::spawn(path, &[path]).expect("program baslatilamadi");
@@ -9,10 +9,7 @@ fn run_program(path: &str) -> i32 {
 }
 
 fn wait_ticks(ticks: u64) {
-    let start = pit::ticks();
-    while pit::ticks() - start < ticks {
-        cpu::halt();
-    }
+    scheduler::sleep(ticks);
 }
 
 /// Kullanıcı alanı programlarını (initrd) çalıştıran açılış testleri. Başarısızlık panic eder.

@@ -100,6 +100,7 @@ global_asm!(
         push r10
         push r8
         push r9
+        call bkl_lock
         mov rdi, rsp
         cld
         call syscall_dispatch
@@ -107,6 +108,7 @@ global_asm!(
     .global syscall_exit_path
     syscall_exit_path:
         cli
+        call bkl_unlock_syscall
         pop r9
         pop r8
         pop r10
@@ -125,12 +127,19 @@ global_asm!(
         pop rsp
         swapgs
         sysretq
+
+    .global user_start
+    user_start:
+        call bkl_raw_lock
+        jmp syscall_exit_path
     "#
 );
 
 unsafe extern "C" {
     fn syscall_entry();
+    #[allow(dead_code)]
     pub fn syscall_exit_path();
+    pub fn user_start();
 }
 
 #[repr(C)]

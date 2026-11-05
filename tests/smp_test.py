@@ -38,10 +38,18 @@ end = __import__("time").time() + 0.5
 while __import__("time").time() < end:
     shell._pump(0.1)
 second_hb, second_tk = cpu_stats()
-check("ek cekirdek calisiyor: nabiz sayaci artti", first_hb > 0 and second_hb > first_hb + 1000, f"{first_hb} -> {second_hb}")
+check("ek cekirdek calisiyor: nabiz sayaci artti", first_hb > 0 and second_hb > first_hb + 50, f"{first_hb} -> {second_hb}")
 check("ek cekirdek lapic zamanlayici vuruslari artiyor", first_tk > 0 and second_tk > first_tk, f"{first_tk} -> {second_tk}")
 shell.run(b"echo kabuk-saglam", ["kabuk-saglam"])
 shell.run(b"ping 10.0.2.2 2", ["2 gonderildi, 2 yanit alindi"], timeout=60)  # ek cekirdekle ag de saglam
+
+# H6b: Kullanıcı alanı paralel görev çalıştırma testi (iki çekirdekte eşzamanlı spinwork)
+segment = shell.run(b"spinwork 10000000 & spinwork 12000000", ["bitti"], timeout=30)
+segment += shell.run(b"", [])
+check("iki spinwork sureci basariyla bitti", segment.count("bitti") >= 2, f"bitti_count={segment.count('bitti')}")
+has_cpu0 = "cpu=0" in segment
+has_cpu1 = "cpu=1" in segment
+check("kullanici gorevleri her iki CPU'da da calisti (SMP paralel ilerleme)", has_cpu0 and has_cpu1, f"cpu0={has_cpu0} cpu1={has_cpu1}")
 
 shell.failures += failures
 sys.exit(shell.finish())

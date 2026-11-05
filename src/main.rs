@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod bkl;
 mod blockdev;
 mod boot;
 mod cpu;
@@ -64,6 +65,7 @@ pub extern "C" fn _start() -> ! {
 
     fpu::init();
     smp::init_bsp();
+    bkl::init();
     gdt::init();
     syscall::init();
     idt::init();

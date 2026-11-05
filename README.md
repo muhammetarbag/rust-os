@@ -20,7 +20,7 @@ Araçlar: `cp mv touch truncate date ls -l head tail sort uniq tee more` ve sat�
 Ağ var: virtio-net, ARP/IPv4/ICMP/UDP (`ping`, UDP soketleri; QEMU kullanıcı modu ağı, guest 10.0.2.15): `ifconfig`, `ping 10.0.2.2`, `udpecho`, `udpsend`.
 TCP de var (el sıkışma, pencere, yeniden gönderim, FIN/RST; `SOCK_STREAM` soketleri): `nc`, `wget http://IP[:PORT]/yol [DOSYA]`, `httpd PORT`, `sum`.
 Adres, ağ geçidi ve DNS açılışta DHCP ile öğrenilir; `nslookup AD`, `wget`/`nc`/`ping` ad kabul eder (DNS sunucusu `/tmp/resolv.conf` ile değiştirilebilir).
-Çok çekirdek (SMP): CPU başına GDT/TSS, `swapgs` ile bağımsız çekirdek yığınları, yerel APIC (LAPIC) MMIO sürücüsü ve kalibre edilmiş periyodik LAPIC zamanlayıcısı devrede (`QEMU_EXTRA="-smp 2"`; `cpuinfo` AP nabzını ve zamanlayıcı vuruşlarını gösterir).
+Çok çekirdek (SMP): CPU başına GDT/TSS, `swapgs` ile bağımsız çekirdek yığınları, Büyük Çekirdek Kilidi (BKL) ile çekirdek koruması, bağlam değişiminde kilit devri ve AP üzerinde eşzamanlı Ring 3 görev çalıştırma (`QEMU_EXTRA="-smp 2"`; `spinwork` süreçleri iki çekirdekte paralel ilerler; `cpuinfo` AP nabzını ve zamanlayıcı vuruşlarını gösterir).
 
 ## Çalıştırma
 

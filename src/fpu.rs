@@ -14,9 +14,8 @@ pub struct FpuState([u8; 512]);
 
 static mut DEFAULT_STATE: FpuState = FpuState([0; 512]);
 
-/// SSE'yi açar (gcc'nin ürettiği kod xmm yazmaçlarını kullanır) ve yeni görevler için
-/// varsayılan FPU durumunu kaydeder.
-pub fn init() {
+/// Bu çekirdekte SSE ve FPU'yu açar (CR0 ve CR4 yazmaçları işlemci başınadır).
+pub fn init_cpu() {
     unsafe {
         let mut cr0: u64;
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
@@ -27,7 +26,14 @@ pub fn init() {
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
         cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+}
 
+/// SSE'yi açar (gcc'nin ürettiği kod xmm yazmaçlarını kullanır) ve yeni görevler için
+/// varsayılan FPU durumunu kaydeder.
+pub fn init() {
+    init_cpu();
+    unsafe {
         asm!("fninit", options(nomem, nostack));
         asm!("fxsave [{}]", in(reg) &raw mut DEFAULT_STATE, options(nostack, preserves_flags));
     }

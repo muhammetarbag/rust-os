@@ -9,6 +9,7 @@ const STUB_COUNT: usize = 64; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
 
 pub const IRQ_BASE: u8 = 32;
 pub const VECTOR_LAPIC_TIMER: u64 = crate::lapic::VECTOR_LAPIC_TIMER as u64;
+pub const VECTOR_IPI_RESCHED: u64 = crate::lapic::VECTOR_IPI_RESCHED as u64;
 const VECTOR_BREAKPOINT: u64 = 3;
 const VECTOR_DOUBLE_FAULT: u64 = 8;
 const VECTOR_GENERAL_PROTECTION: u64 = 13;
@@ -62,9 +63,11 @@ global_asm!(
         jz 1f
         swapgs
     1:
+        call bkl_lock
         mov rdi, rsp
         cld
         call interrupt_handler
+        call bkl_unlock_isr
         test byte ptr [rsp + 144], 3
         jz 2f
         swapgs
@@ -256,11 +259,14 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
         VECTOR_LAPIC_TIMER => {
             crate::lapic::eoi();
             let cpu_id = crate::smp::current_cpu_id();
-            if cpu_id == 0 {
-                scheduler::on_tick();
-            } else {
+            if cpu_id != 0 {
                 crate::smp::record_ap_tick(cpu_id);
             }
+            scheduler::on_tick();
+        }
+        VECTOR_IPI_RESCHED => {
+            crate::lapic::eoi();
+            scheduler::set_need_resched();
         }
         VECTOR_KEYBOARD => {
             let scancode = unsafe { port::inb(0x60) };
@@ -292,11 +298,9 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
         }
     }
 
-    // Zamanlayıcı dışı bir kesme (disk, ağ, klavye) bir görevi uyandırdıysa hemen yeniden zamanla (10 ms'lik vuruşu bekleme).
+    // Zamanlayıcı dışı bir kesme (disk, ağ, klavye, IPI) bir görevi uyandırdıysa hemen yeniden zamanla.
     if frame.vector != VECTOR_TIMER && frame.vector != VECTOR_LAPIC_TIMER && frame.vector >= IRQ_BASE as u64 {
-        if crate::smp::current_cpu_id() == 0 {
-            scheduler::preempt_after_irq();
-        }
+        scheduler::preempt_after_irq();
     }
 
     // Kullanıcı kodu bu kesmeyle bölündüyse, ring 3'e dönmeden önce bekleyen sinyaller uygulanır.

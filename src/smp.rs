@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use limine::mp::Cpu;
 
-use crate::{boot, cpu, gdt, idt, lapic, pit, println};
+use crate::{boot, cpu, fpu, gdt, idt, lapic, pit, println, syscall};
 
 pub const MAX_CPUS: usize = 8;
 
@@ -19,6 +19,7 @@ pub struct PerCpu {
     pub cpu_id: u32,           // offset 16: mantıksal CPU numarası (0, 1, ...)
     pub lapic_id: u32,         // offset 20: donanım yerel APIC kimliği
     pub current_task_id: u64,  // offset 24: bu CPU'da koşan güncel görev
+    pub bkl_depth: u32,        // offset 32: BKL derinliği (0 = kilit yok, 1+ = kilitli)
 }
 
 const _: () = {
@@ -27,6 +28,7 @@ const _: () = {
     assert!(core::mem::offset_of!(PerCpu, cpu_id) == 16);
     assert!(core::mem::offset_of!(PerCpu, lapic_id) == 20);
     assert!(core::mem::offset_of!(PerCpu, current_task_id) == 24);
+    assert!(core::mem::offset_of!(PerCpu, bkl_depth) == 32);
 };
 
 pub static mut PER_CPU: [PerCpu; MAX_CPUS] = [const {
@@ -36,6 +38,7 @@ pub static mut PER_CPU: [PerCpu; MAX_CPUS] = [const {
         cpu_id: 0,
         lapic_id: 0,
         current_task_id: 0,
+        bkl_depth: 0,
     }
 }; MAX_CPUS];
 
@@ -70,6 +73,7 @@ pub fn init_per_cpu(cpu_id: usize, lapic_id: u32) {
         PER_CPU[cpu_id].kernel_rsp = 0;
         PER_CPU[cpu_id].user_rsp_scratch = 0;
         PER_CPU[cpu_id].current_task_id = 0;
+        PER_CPU[cpu_id].bkl_depth = 0;
 
         let ptr = &raw mut PER_CPU[cpu_id] as u64;
         cpu::write_msr(cpu::MSR_GS_BASE, ptr);
@@ -77,8 +81,16 @@ pub fn init_per_cpu(cpu_id: usize, lapic_id: u32) {
     }
 }
 
+/// AP'lerin alacağı sıralı mantıksal CPU numarası (1, 2, ...).
+static ALLOCATED_CPU_ID: AtomicU32 = AtomicU32::new(1);
+
 pub fn record_ap_tick(_cpu_id: usize) {
     AP_TICKS.fetch_add(1, Ordering::Relaxed);
+    HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn record_heartbeat() {
+    HEARTBEAT.fetch_add(1, Ordering::Relaxed);
 }
 
 pub fn ap_ticks() -> u64 {
@@ -87,18 +99,22 @@ pub fn ap_ticks() -> u64 {
 
 /// AP'nin girişi: Limine bu işlevi AP'nin kendi yığınında, 64 bit kipte, kesmeler kapalıyken çağırır.
 unsafe extern "C" fn ap_main(cpu: &Cpu) -> ! {
-    let cpu_id = ONLINE.load(Ordering::SeqCst) as usize + 1;
+    let cpu_id = ALLOCATED_CPU_ID.fetch_add(1, Ordering::SeqCst) as usize;
     init_per_cpu(cpu_id, cpu.lapic_id);
     gdt::init_cpu(cpu_id);
     idt::init_cpu();
+    syscall::init();
+    fpu::init_cpu();
     lapic::init_cpu();
     lapic::start_timer_ap();
-    cpu::enable_interrupts();
 
+    crate::bkl::raw_lock();
+    crate::scheduler::init_ap(cpu_id);
     ONLINE.fetch_add(1, Ordering::SeqCst);
+    crate::bkl::raw_unlock();
+    crate::scheduler::idle_loop();
     loop {
-        HEARTBEAT.fetch_add(1, Ordering::Relaxed);
-        core::hint::spin_loop();
+        cpu::halt();
     }
 }
 
@@ -121,7 +137,11 @@ pub fn init() {
     }
     let start = pit::ticks();
     while ONLINE.load(Ordering::SeqCst) < started && pit::ticks() - start < 100 {
-        cpu::halt();
+        crate::bkl::bkl_unlock();
+        unsafe {
+            core::arch::asm!("sti; hlt", options(nomem, nostack));
+        }
+        crate::bkl::bkl_lock();
     }
     println!("smp: {} cekirdek (BSP + {} ek cekirdek calisiyor)", cpus.len(), ONLINE.load(Ordering::SeqCst));
 }
