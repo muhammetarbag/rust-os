@@ -63,6 +63,11 @@ pub(crate) fn set_config(config: Config) {
     ARP_CACHE.lock().clear(); // eski alt ağın girdileri geçersiz
 }
 
+/// Kira yenilenince yalnızca kira süresini günceller (ARP önbelleği ve adres korunur).
+pub(crate) fn set_lease(lease: u32) {
+    CONFIG.lock().lease = lease;
+}
+
 /// DHCP başlarken adres 0.0.0.0 olur (gönderilen paketlerin kaynağı böyle çıkar).
 pub(crate) fn clear_ip() {
     CONFIG.lock().ip = [0; 4];

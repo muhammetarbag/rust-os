@@ -37,3 +37,31 @@
 - Reno basit: SACK, gecikmeli ACK, RTT ölçümü (RTO sabit 1 sn başlangıç, ikiye katlanan) ve `cwnd` doğrulaması yok; hızlı kurtarmada Reno'nun "şişirme" (+3 MSS) adımı yok, yeniden gönderim go-back-N.
 - Loopback paketleri `lose()` (netdrop) kayıp enjeksiyonuna da tabidir; MTU/bölme yok (MSS 1460 loopback'te de).
 - `tcpstats` sayaçları sistem geneli (bağlantı başına değil).
+
+# H4, 2. kısım: DHCP kira yenileme ve DNS önbelleği / CNAME
+
+## Ne yapıldı
+
+- DHCP kira yenileme (`src/dhcp.rs`, RFC 2131 4.4.5): ilk alımdan sonra istemci iş parçacığı kira yöneticisi olur. T1 = kiranın yarısında sunucuya DOĞRUDAN (unicast, `ciaddr` dolu) `REQUEST`; yanıt
+  gelmezse saniyede bir tekrar; T2 = 7/8'den sonra yayın (REBINDING). `ACK` gelince kira süresi güncellenir (`net::set_lease`, adres ve ARP önbelleği korunur) ve "dhcp: kira yenilendi" yazılır.
+  `NAK` gelirse ya da kira dolarsa adres bırakılır ve baştan keşif (DISCOVER) yapılır; sunucu yoksa sabit yapılandırmaya düşülür. Süresiz kira (0) yenilenmez. `run.sh`: `QEMU_NETDEV` ile ağ aygıtı değiştirilebilir.
+- DNS önbelleği: çekirdekte 32 girişli, TTL'li, büyük/küçük harf duyarsız tablo (`dnscache`, sistem çağrısı 412: ara / ekle / temizle; TTL en çok 3600 sn, 0 eklenmez). Kullanıcı çözümleyicisi
+  `resolve` (`wget`, `nc`, `ping`) önce tabloya bakar, sonucu A kaydının TTL'iyle yazar. `nslookup` bilerek önbelleği kullanmaz (tanılama aracı).
+- CNAME: yanıtta yalnızca takma ad varsa (A kaydı yok) hedef ad (sıkıştırma işaretçileri çözülerek) yeniden sorgulanır; en çok 8 adım (`-40`: zincir çok uzun/döngülü). Yanıtta CNAME + A birlikte
+  gelirse tek sorgu yeter.
+
+## Nasıl doğrulandı
+
+- `tests/dhcp_renew_test.py`: QEMU'nun `dgram` ağına bağlı, Python'da yazılmış L2 uç noktası (ARP + DHCP sunucusu, kira 8 sn). Kontroller: açılışta adres (10.77.0.50, kira 8 sn); T1'de (≈4 sn) sunucuya
+  unicast `REQUEST` ve `ciaddr` dolu; "kira yenilendi"; ikinci yenileme; sunucu `NAK` verince yeniden DISCOVER ve yeni adres (10.77.0.51); sunucu susunca kira dolar ve adres bırakılır.
+- `tests/dhcp_test.py` (genişletildi, sahte DNS sunucusuyla): `alias.lab` → `ornek.lab` (yalnızca CNAME yanıtı, 2 sorgu), `zincir.lab` → `alias.lab` → `ornek.lab` (3 sorgu), `birlesik.lab`
+  (CNAME + A, 1 sorgu), `dongu.lab` (CNAME kendine; en çok 9 sorgu, adres yok); `ping kisa.lab` (TTL 2 sn): ilk sorgu DNS'e gider, ikincisi önbellekten (yeni sorgu yok), 3 sn sonra yeniden sorgulanır;
+  `wget http://alias.lab` iki kez: ilk seferde 2 sorgu, ikincisinde 0.
+- Negatif kontroller (kod bilerek bozuldu, test düştü): DHCP — yenilemeyi kapatma (zaman aşımı), yenilemeyi yayınla gönderme (unicast denetimi), NAK'ı yok sayma (zaman aşımı). DNS — önbelleğe yazmama,
+  CNAME'i izlememe, TTL'i yok sayma.
+
+## Bilinen sınırlar
+
+- DHCP: DECLINE/RELEASE, ARP ile adres çakışması denetimi, `T1`/`T2` seçenekleri (58/59) yok (7/8 ve 1/2 sabit), birden çok sunucu seçimi yok. Kira süresi dolunca bağlantılar adres değişirse kopar.
+- DNS: yalnızca A kaydı ve UDP (TCP'ye geçiş, EDNS, AAAA yok); olumsuz yanıt (NXDOMAIN) önbelleğe alınmaz; önbellek anahtarı yalnızca ad (sunucu değişse de eski kayıt TTL dolana dek geçerli).
+- Önbellek `resolve` kullanan araçlarla sınırlı; `nslookup` kullanmaz.

@@ -47,13 +47,13 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 - Bitti ölçütü: `busybox ash` açılır; en az 15 applet (`sed`, `awk`, `find`, `xargs`, `tar`, `grep`, `sort`, `wc`, `cut`, `tr`, `diff` ...)
   kendi testlerini ana makinedeki çıktıyla karşılaştırarak geçer.
 
-## H4. Ağ cilası  <- SÜRÜYOR (loopback ve Reno BİTTİ: `docs/notes/m24-ag-cilasi.md`; DHCP yenileme ve DNS önbelleği/CNAME kaldı)
+## H4. Ağ cilası  <- BİTTİ (2026-11-05; `docs/notes/m24-ag-cilasi.md`, `tests/loopback_test.py`, `tests/dhcp_renew_test.py`, `tests/dhcp_test.py`)
 - TCP Reno (yavaş başlangıç, tıkanıklık sakınma, hızlı kurtarma); `netdrop` ile kayıplı hatta ölçülebilir iyileşme.
 - Loopback (`127.0.0.1`): aynı makinede `httpd` + `wget`; ana makineye bağımlılığı olmayan test.
 - DHCP kira yenileme; DNS önbellek, CNAME takibi.
 - Bitti ölçütü: Her biri sayaç ya da zamanla gösterilir (tıkanıklık penceresi evrimi, loopback transferi, yenileme paketi, önbellek isabeti).
 
-## H5. Disk kesmesi ve gerçek fsync
+## H5. Disk kesmesi ve gerçek fsync  <- SIRADA
 - virtio-blk tamamlanma kesmesi (yoklama yerine uyuma); isteğe bağlı: ext2 yazma önbelleği (geri yazma) + `fsync`/`sync`.
 - Bitti ölçütü: Disk G/Ç sırasında CPU başka göreve geçer (ölçülür); `fsync` sonrası çökme benzetimi (QEMU'yu sert öldürme) tutarlı;
   `e2fsck` temiz.
@@ -70,5 +70,6 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 |---|---|---|---|
 | H0 | 2026-11-05 | `3c85608` | `tests/run_all.py` |
 | H1 | 2026-11-05 | `2ad914e` | `poll`/`ppoll`/`select`/`pselect6`, tek süreçli `nc`, fd sınırı 256; 17/17 test |
+| H4 | 2026-11-05 | "Loopback, TCP Reno..." ve "DHCP kira yenileme, DNS onbellegi" (git log) | loopback, Reno, sıfır pencere düzeltmesi, DHCP yenileme, DNS önbelleği + CNAME; `tcp_test` 360 → 160 sn |
 | H3 | 2026-11-05 | "busybox uyumlulugu" (git log) | busybox 1.36.1 (55 applet, ash) çalışıyor; `rt_sigsuspend`, `st_ino`, `chown`, `link` eklendi |
 | H2 | 2026-11-05 | "Kabuk betikleri" (git log) | kabuk dili (değişken, `$()`, glob, if/for/while, betik, `#!`), `exec` 96 argüman |

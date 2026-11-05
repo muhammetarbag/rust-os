@@ -56,10 +56,30 @@ def dns_server():
         question = data[12 : end + 5]
         name = ".".join(labels)
         dns_queries.append(name)
-        if name == "ornek.lab":
-            header = data[:2] + struct.pack(">HHHHH", 0x8180, 1, 1, 0, 0)
-            answer = b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + socket.inet_aton(HOST_IP)
-            dns_socket.sendto(header + question + answer, address)
+
+        def encode(target):
+            return b"".join(bytes([len(label)]) + label.encode() for label in target.split(".")) + b"\0"
+
+        def cname(target, ttl=60):
+            rdata = encode(target)
+            return b"\xc0\x0c" + struct.pack(">HHIH", 5, 1, ttl, len(rdata)) + rdata
+
+        def a_record(ttl):
+            return b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, ttl, 4) + socket.inet_aton(HOST_IP)
+
+        # ad -> yanıttaki kayıtlar (CNAME'ler yalnızca takma ad verir; çözümleyici hedefi yeniden sorgulamalı)
+        records = {
+            "ornek.lab": [a_record(60)],
+            "kisa.lab": [a_record(2)],
+            "alias.lab": [cname("ornek.lab")],
+            "zincir.lab": [cname("alias.lab")],
+            "birlesik.lab": [cname("ornek.lab"), a_record(60)],
+            "dongu.lab": [cname("dongu.lab")],
+        }
+        if name in records:
+            answers = records[name]
+            header = data[:2] + struct.pack(">HHHHH", 0x8180, 1, len(answers), 0, 0)
+            dns_socket.sendto(header + question + b"".join(answers), address)
         else:
             header = data[:2] + struct.pack(">HHHHH", 0x8183, 1, 0, 0, 0)  # NXDOMAIN
             dns_socket.sendto(header + question, address)
@@ -131,6 +151,30 @@ shell.run(f"nslookup yok.lab {HOST_IP}:{DNS_PORT}".encode(), ["yok.lab bulunamad
 shell.run(f"echo nameserver {HOST_IP}:{DNS_PORT} > /tmp/resolv.conf".encode(), [])
 shell.run(b"nslookup ornek.lab", [f"Sunucu: {HOST_IP}#{DNS_PORT}", f"Adres: {HOST_IP}"], timeout=30)  # resolv.conf kullanıldı
 failures += check("sahte DNS sunucusu sorguları gördü", dns_queries.count("ornek.lab") >= 2 and "yok.lab" in dns_queries, repr(dns_queries))
+
+# ---- CNAME zincirleri (yanıtta yalnızca takma ad: çözümleyici hedefi yeniden sorgular) ----
+server_arg = f"{HOST_IP}:{DNS_PORT}"
+for alias, expect_queries in [("alias.lab", ["alias.lab", "ornek.lab"]), ("zincir.lab", ["zincir.lab", "alias.lab", "ornek.lab"]), ("birlesik.lab", ["birlesik.lab"])]:
+    start = len(dns_queries)
+    shell.run(f"nslookup {alias} {server_arg}".encode(), [f"Adres: {HOST_IP}"], timeout=30)
+    failures += check(f"{alias}: CNAME zinciri izlendi (sorgular {expect_queries})", dns_queries[start:] == expect_queries, repr(dns_queries[start:]))
+shell.run(f"nslookup dongu.lab {server_arg}".encode(), [], absent=["Adres:"], timeout=60)  # CNAME döngüsü sonsuz sürmez
+failures += check("CNAME dongusu en cok 9 sorguda kesildi", dns_queries.count("dongu.lab") <= 9, str(dns_queries.count("dongu.lab")))
+
+# ---- önbellek (resolve: ping/wget/nc; nslookup önbelleği kullanmaz) ----
+shell.run(b"ping kisa.lab 1", ["1 gonderildi, 1 yanit alindi"], timeout=60)
+first = dns_queries.count("kisa.lab")
+shell.run(b"ping kisa.lab 1", ["1 gonderildi, 1 yanit alindi"], timeout=60)
+failures += check("ilk ping adi DNS'ten cozdu, ikincisi onbellekten (yeni sorgu yok)", first == 1 and dns_queries.count("kisa.lab") == 1, f"{first} -> {dns_queries.count('kisa.lab')}")
+import time as _time
+_time.sleep(3.2)  # kayıt ömrü 2 sn
+shell.run(b"ping kisa.lab 1", ["1 gonderildi, 1 yanit alindi"], timeout=60)
+failures += check("omur dolunca ad yeniden sorgulandi", dns_queries.count("kisa.lab") == 2, str(dns_queries.count("kisa.lab")))
+start = len(dns_queries)
+shell.run(f"wget http://alias.lab:{HTTP_PORT}/rnd.bin /tmp/a1.bin".encode(), ["50000 bayt indirildi"], absent=["cozumlenemedi"], timeout=120)
+after_first = len(dns_queries)
+shell.run(f"wget http://alias.lab:{HTTP_PORT}/rnd.bin /tmp/a2.bin".encode(), ["50000 bayt indirildi"], timeout=120)
+failures += check("wget CNAME'li adi cozdu (alias.lab, ornek.lab); ikinci wget onbellekten", dns_queries[start:after_first] == ["alias.lab", "ornek.lab"] and len(dns_queries) == after_first, repr(dns_queries[start:]))
 
 # ---- adla bağlanma ----
 shell.run(f"wget http://ornek.lab:{HTTP_PORT}/rnd.bin /tmp/rnd.bin".encode(), ["50000 bayt indirildi"], absent=["cozumlenemedi"], timeout=120)

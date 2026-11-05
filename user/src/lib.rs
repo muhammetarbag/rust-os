@@ -383,8 +383,45 @@ fn dns_skip_name(message: &[u8], mut position: usize) -> Option<usize> {
     }
 }
 
-/// DNS yanıtından ilk A kaydını çıkarır. `Err(-2)`: ad yok (NXDOMAIN ya da A kaydı yok).
-fn dns_parse(message: &[u8], id: u16) -> Result<[u8; 4], i64> {
+/// Sıkıştırma işaretçilerini izleyerek `position`'daki adı noktalı biçimde `out`a yazar; uzunluğu döndürür.
+fn dns_read_name(message: &[u8], mut position: usize, out: &mut [u8; 256]) -> Option<usize> {
+    let mut length = 0;
+    let mut jumps = 0;
+    loop {
+        let label = *message.get(position)? as usize;
+        if label == 0 {
+            return Some(length);
+        }
+        if label & 0xC0 == 0xC0 {
+            jumps += 1;
+            if jumps > 10 {
+                return None;
+            }
+            position = ((label & 0x3F) << 8) | *message.get(position + 1)? as usize;
+            continue;
+        }
+        let text = message.get(position + 1..position + 1 + label)?;
+        if length + label + 1 > out.len() {
+            return None;
+        }
+        if length > 0 {
+            out[length] = b'.';
+            length += 1;
+        }
+        out[length..length + label].copy_from_slice(text);
+        length += label;
+        position += 1 + label;
+    }
+}
+
+/// Bir DNS yanıtının işe yarar kısmı: adres (ve ömrü, sn) ya da yalnızca takma ad (CNAME) hedefi.
+enum DnsAnswer {
+    Address([u8; 4], u32),
+    Alias([u8; 256], usize),
+}
+
+/// DNS yanıtından ilk A kaydını (ya da yalnızca takma ad kaydı varsa CNAME hedefini) çıkarır. `Err(-2)`: ad yok (NXDOMAIN ya da kayıt yok).
+fn dns_parse(message: &[u8], id: u16) -> Result<DnsAnswer, i64> {
     if message.len() < 12 || u16::from_be_bytes([message[0], message[1]]) != id || message[2] & 0x80 == 0 {
         return Err(-71); // bu sorguya ait bir yanıt değil
     }
@@ -399,24 +436,34 @@ fn dns_parse(message: &[u8], id: u16) -> Result<[u8; 4], i64> {
     for _ in 0..questions {
         position = dns_skip_name(message, position).ok_or(-71i64)? + 4;
     }
+    let mut alias = None;
     for _ in 0..answers {
         position = dns_skip_name(message, position).ok_or(-71i64)?;
         let header = message.get(position..position + 10).ok_or(-71i64)?;
         let kind = u16::from_be_bytes([header[0], header[1]]);
         let class = u16::from_be_bytes([header[2], header[3]]);
+        let ttl = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
         let length = u16::from_be_bytes([header[8], header[9]]) as usize;
         position += 10;
         if kind == 1 && class == 1 && length == 4 {
             let data = message.get(position..position + 4).ok_or(-71i64)?;
-            return Ok([data[0], data[1], data[2], data[3]]);
+            return Ok(DnsAnswer::Address([data[0], data[1], data[2], data[3]], ttl));
+        }
+        if kind == 5 && class == 1 {
+            let mut name = [0u8; 256];
+            let name_length = dns_read_name(message, position, &mut name).ok_or(-71i64)?;
+            alias = Some((name, name_length));
         }
         position += length;
     }
-    Err(-2)
+    match alias {
+        Some((name, length)) => Ok(DnsAnswer::Alias(name, length)),
+        None => Err(-2),
+    }
 }
 
-/// Belirtilen sunucudan `name` için A kaydı ister (UDP, 3 deneme x 2 sn). Hatalar: -2 ad yok, -110 sunucu yanıt vermedi.
-pub fn resolve_with(name: &str, server: ([u8; 4], u16)) -> Result<[u8; 4], i64> {
+/// Tek sorgu: `name` için A kaydı ister (UDP, 3 deneme x 2 sn).
+fn dns_query(name: &str, server: ([u8; 4], u16)) -> Result<DnsAnswer, i64> {
     let mut query = [0u8; 300];
     let id = (getpid() as u16).wrapping_mul(31).wrapping_add(0x4D49);
     query[0..2].copy_from_slice(&id.to_be_bytes());
@@ -477,7 +524,50 @@ pub fn resolve_with(name: &str, server: ([u8; 4], u16)) -> Result<[u8; 4], i64> 
     outcome
 }
 
-/// Ad ya da IPv4 adresi → IPv4 adresi (ad için DNS sorgusu yapar). Hatalar için `resolve_with`'e bakın; -113: DNS sunucusu yok.
+/// Belirtilen sunucudan `name` için A kaydı ister; CNAME zincirini en çok 8 adım izler. (adres, ömür sn).
+/// Hatalar: -2 ad yok, -110 sunucu yanıt vermedi, -40 çok uzun/döngülü takma ad zinciri.
+pub fn resolve_with_ttl(name: &str, server: ([u8; 4], u16)) -> Result<([u8; 4], u32), i64> {
+    let mut current = [0u8; 256];
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name.len() > 253 {
+        return Err(-22);
+    }
+    current[..name.len()].copy_from_slice(name.as_bytes());
+    let mut current_length = name.len();
+    for _ in 0..=8 {
+        let text = core::str::from_utf8(&current[..current_length]).map_err(|_| -22i64)?;
+        match dns_query(text, server)? {
+            DnsAnswer::Address(ip, ttl) => return Ok((ip, ttl)),
+            DnsAnswer::Alias(target, length) => {
+                current = target;
+                current_length = length;
+            }
+        }
+    }
+    Err(-40)
+}
+
+/// Belirtilen sunucudan `name` için A kaydı ister (CNAME izlenir). Hatalar için `resolve_with_ttl`'e bakın.
+pub fn resolve_with(name: &str, server: ([u8; 4], u16)) -> Result<[u8; 4], i64> {
+    resolve_with_ttl(name, server).map(|(ip, _)| ip)
+}
+
+/// Çekirdekteki paylaşılan DNS önbelleği (`dnscache` sistem çağrısı): ad → adres, ömür dolunca silinir.
+fn dnscache_call(operation: u64, name: &str, ip: [u8; 4], ttl: u32) -> Option<([u8; 4], u32)> {
+    if name.len() >= 128 {
+        return None;
+    }
+    let mut buffer = [0u8; 136];
+    buffer[..name.len()].copy_from_slice(name.as_bytes());
+    buffer[128..132].copy_from_slice(&ip);
+    buffer[132..136].copy_from_slice(&ttl.to_le_bytes());
+    if syscall(412, operation, buffer.as_mut_ptr() as u64, 0) < 0 {
+        return None;
+    }
+    Some(([buffer[128], buffer[129], buffer[130], buffer[131]], u32::from_le_bytes([buffer[132], buffer[133], buffer[134], buffer[135]])))
+}
+
+/// Ad ya da IPv4 adresi → IPv4 adresi (ad için önce önbellek, sonra DNS sorgusu). Hatalar için `resolve_with_ttl`'e bakın; -113: DNS sunucusu yok.
 pub fn resolve(name: &str) -> Result<[u8; 4], i64> {
     if let Some(ip) = parse_ipv4(name) {
         return Ok(ip);
@@ -487,8 +577,18 @@ pub fn resolve(name: &str) -> Result<[u8; 4], i64> {
     if name.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.') {
         return Err(-22);
     }
+    if let Some((ip, _)) = dnscache_call(0, name, [0; 4], 0) {
+        return Ok(ip);
+    }
     let server = dns_server().ok_or(-113i64)?;
-    resolve_with(name, server)
+    let (ip, ttl) = resolve_with_ttl(name, server)?;
+    dnscache_call(1, name, ip, ttl);
+    Ok(ip)
+}
+
+/// Önbelleği boşaltır.
+pub fn dnscache_clear() {
+    dnscache_call(2, "-", [0; 4], 0);
 }
 
 /// `path`'i NUL ile bitirip bir yığın tamponuna koyar ve işaretçiyle çağırır.

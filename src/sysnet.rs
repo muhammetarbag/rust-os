@@ -200,6 +200,61 @@ pub fn sys_setsockopt(fd: u64, level: u64, option: u64, value: u64, length: u64)
 
 /// `netdrop(n, tampon)`: `n` != `u64::MAX` ise TCP segmentlerinin ortalama 1/n'ini (sözde rastgele) düşürmeye başlar (0 = kapat). `tampon` boş
 /// değilse 8 bayt yazar: yeniden gönderim sayısı (u32) ve düşürülen segment sayısı (u32).
+/// DNS önbelleği (süreçler arası paylaşılır; kullanıcı çözümleyicisi `resolve` kullanır).
+struct DnsEntry {
+    name: alloc::string::String,
+    ip: [u8; 4],
+    expires: u64,
+}
+
+static DNS_CACHE: crate::sync::SpinLock<alloc::vec::Vec<DnsEntry>> = crate::sync::SpinLock::new(alloc::vec::Vec::new());
+const DNS_CACHE_MAX: usize = 32;
+const DNS_TTL_MAX: u32 = 3600;
+
+/// `dnscache(işlem, tampon)`; tampon: ad (NUL'lu, 128 bayt) + ip (4) + ttl sn (u32). İşlem 0: ara (bulunursa ip ve kalan ttl yazılır,
+/// yoksa -2), 1: ekle/güncelle (ttl 0 eklenmez; en çok 3600 sn), 2: temizle.
+pub fn sys_dnscache(operation: u64, buffer: u64) -> i64 {
+    let Some(mut data) = process::copy_from_user(buffer, 136) else {
+        return EFAULT;
+    };
+    let end = data[..128].iter().position(|&byte| byte == 0).unwrap_or(128);
+    let name = alloc::string::String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+    let now = crate::pit::ticks();
+    let mut cache = DNS_CACHE.lock();
+    cache.retain(|entry| entry.expires > now);
+    match operation {
+        0 => {
+            let Some(entry) = cache.iter().find(|entry| entry.name == name) else {
+                return -2;
+            };
+            data[128..132].copy_from_slice(&entry.ip);
+            data[132..136].copy_from_slice(&(((entry.expires - now).div_ceil(100)) as u32).to_le_bytes());
+            drop(cache);
+            if process::copy_to_user(buffer, &data).is_none() { EFAULT } else { 0 }
+        }
+        1 => {
+            let ttl = u32::from_le_bytes(data[132..136].try_into().unwrap()).min(DNS_TTL_MAX);
+            if ttl == 0 || name.is_empty() {
+                return 0;
+            }
+            let ip: [u8; 4] = data[128..132].try_into().unwrap();
+            let expires = now + ttl as u64 * 100;
+            cache.retain(|entry| entry.name != name);
+            if cache.len() >= DNS_CACHE_MAX {
+                let oldest = cache.iter().enumerate().min_by_key(|(_, entry)| entry.expires).map(|(index, _)| index).unwrap_or(0);
+                cache.remove(oldest);
+            }
+            cache.push(DnsEntry { name, ip, expires });
+            0
+        }
+        2 => {
+            cache.clear();
+            0
+        }
+        _ => EINVAL,
+    }
+}
+
 /// `tcpstats(tampon)`: 5 adet u32: yeniden gönderim, hızlı yeniden gönderim, zaman aşımı, en büyük cwnd, son ssthresh.
 pub fn sys_tcpstats(buffer: u64) -> i64 {
     let values = crate::tcp::congestion_stats();

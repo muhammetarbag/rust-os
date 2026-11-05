@@ -52,6 +52,7 @@ python3 -I tests/tcp_test.py     # TCP: wget/nc/httpd, pencere yönetimi, paket 
 python3 -I tests/loopback_test.py  # loopback (127.0.0.1, kendi adres): ICMP/UDP/TCP, Reno sayaçları, kayıpta yeniden gönderim
 python3 -I tests/poll_test.py    # poll/ppoll/select/pselect: borular, TTY, TCP (zaman aşımı ve uyanma süreleri dahil)
 python3 -I tests/dhcp_test.py    # DHCP (farklı alt ağ) ve DNS (sahte sunucu), adla bağlanma
+python3 -I tests/dhcp_renew_test.py  # DHCP kira yenileme (sahte L2 sunucu): T1 unicast REQUEST, NAK, kira dolması
 python3 -I tests/sigh_test.py    # kullanıcı sinyal işleyicileri (musl c-sigdemo)
 python3 -I tests/jobctl_test.py  # Ctrl-Z, bg/fg, SIGSTOP/SIGCONT
 python3 -I tests/tools_test.py   # dosya araçları, rename/ftruncate, ed + tcc (diski sıfırlar, e2fsck)
