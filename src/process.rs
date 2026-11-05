@@ -23,8 +23,9 @@ const AT_PAGESZ: u64 = 6;
 const AT_RANDOM: u64 = 25;
 const PHDR_ENTRY_SIZE: u64 = 56;
 const MAX_PATH: usize = 256;
-const MAX_ARGS: usize = 32;
-const MAX_ARG_BYTES: usize = 8 * 1024;
+const MAX_ARGS: usize = 96;
+const MAX_SHEBANG_DEPTH: usize = 4;
+const MAX_ARG_BYTES: usize = 16 * 1024;
 const E2BIG: i64 = -7;
 const WNOHANG: u64 = 1;
 const WUNTRACED: u64 = 2;
@@ -132,9 +133,29 @@ struct Image {
     brk_start: u64,
 }
 
-/// `path`'teki programdan yeni bir adres alanı kurar.
+/// `path`'teki programdan yeni bir adres alanı kurar. Dosya `#!yorumlayıcı [seçenek]` ile başlıyorsa yorumlayıcı
+/// `[yorumlayıcı, seçenek, path, args[1..]]` argümanlarıyla başlatılır.
 fn build_image(path: &str, args: &[&str]) -> Result<Image, SpawnError> {
+    build_image_nested(path, args, 0)
+}
+
+fn build_image_nested(path: &str, args: &[&str], depth: usize) -> Result<Image, SpawnError> {
     let image = vfs::read_file(path).map_err(SpawnError::Fs)?;
+    if image.starts_with(b"#!") {
+        if depth >= MAX_SHEBANG_DEPTH {
+            return Err(SpawnError::Fs(syscall::ELOOP));
+        }
+        let end = image.iter().take(256).position(|&byte| byte == b'\n').unwrap_or(image.len().min(256));
+        let line = core::str::from_utf8(&image[2..end]).map_err(|_| SpawnError::Fs(syscall::EINVAL))?.trim();
+        let mut parts = line.splitn(2, [' ', '\t']);
+        let interpreter = parts.next().filter(|name| !name.is_empty()).ok_or(SpawnError::Fs(syscall::EINVAL))?;
+        let option = parts.next().map(str::trim).filter(|option| !option.is_empty());
+        let mut new_args: Vec<&str> = alloc::vec![interpreter];
+        new_args.extend(option);
+        new_args.push(path);
+        new_args.extend(args.iter().skip(1).copied());
+        return build_image_nested(interpreter, &new_args, depth + 1);
+    }
     let aspace = AddressSpace::new().map_err(|_| SpawnError::OutOfMemory)?;
     let result = (|| {
         let loaded = elf::load(&aspace, &image).map_err(|error| match error {

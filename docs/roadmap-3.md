@@ -35,12 +35,12 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 - Bitti ölçütü: C programı `select` ile stdin + boru + TCP soketini birlikte bekler; Rust tarafında `poll` kütüphane sarmalayıcısı;
   `nc` tek süreçle çalışır; ana makine tarafı gerçek karşı taraf (TCP). Zaman aşımı, Ctrl-C ve kapanan uç (`POLLHUP`) ayrı adımlarla sınanır.
 
-## H2. Kabuk betikleri  <- SIRADA
+## H2. Kabuk betikleri  <- BİTTİ (2026-11-05; `docs/notes/m22-kabuk-betikleri.md`, `tests/script_test.py`)
 - `;`, `&&`, `||`, `$DEĞİŞKEN`, `$?`, `VAR=değer`, `export`, tek/çift tırnak, `*` ve `?` glob, `#` yorum, `sh dosya` ile betik çalıştırma,
   `#!` satırı (çekirdekte `execve`), `if/then/else/fi`, `for ... in ...; do ...; done`, `while`.
 - Bitti ölçütü: OS içinde yazılan betik (`ed` ile) çalışır; koşul, döngü ve glob içeren betik doğru çıktıyı verir; `shell_test` düşmez.
 
-## H3. busybox uyumluluğu
+## H3. busybox uyumluluğu  <- SIRADA
 - Statik musl ile busybox derle (`tools/build-busybox.sh`, indirme gerektirir; sağlama toplamı güvenilir bir referansla doğrulanamıyorsa
   roadmap-2'deki gibi not düşülür), initrd'ye `/bin/busybox` ve birkaç bağ (`ash`, `ls`, `grep`, `sed`, `awk`, `find`, `xargs`, `tar` ...).
 - Eksik syscall'lar bu işin çıktısıdır: çalıştır, düşen syscall'ı ekle, tekrarla.
@@ -69,4 +69,5 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 | Madde | Tarih | Commit | Not |
 |---|---|---|---|
 | H0 | 2026-11-05 | `3c85608` | `tests/run_all.py` |
-| H1 | 2026-11-05 | (bkz. git log) | `poll`/`ppoll`/`select`/`pselect6`, tek süreçli `nc`, fd sınırı 256; 17/17 test |
+| H1 | 2026-11-05 | `2ad914e` | `poll`/`ppoll`/`select`/`pselect6`, tek süreçli `nc`, fd sınırı 256; 17/17 test |
+| H2 | 2026-11-05 | "Kabuk betikleri" (git log) | kabuk dili (değişken, `$()`, glob, if/for/while, betik, `#!`), `exec` 96 argüman |

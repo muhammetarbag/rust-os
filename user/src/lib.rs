@@ -76,7 +76,7 @@ pub const SEEK_CUR: u64 = 1;
 pub const SEEK_END: u64 = 2;
 
 const MAX_PATH: usize = 256;
-const MAX_ARGS: usize = 32;
+const MAX_ARGS: usize = 96;
 
 /// Linux x86_64 `struct stat` (144 bayt).
 #[repr(C)]
@@ -747,7 +747,7 @@ pub fn fork() -> i64 {
 
 /// `path` programını `args` argümanlarıyla (args[0] program adıdır) çalıştırır. Başarılıysa dönmez.
 pub fn exec(path: &str, args: &[&str]) -> i64 {
-    let mut strings = [0u8; 1024];
+    let mut strings = [0u8; 6144];
     let mut pointers = [0u64; MAX_ARGS + 1];
     if path.len() + 1 > MAX_PATH {
         return -36;

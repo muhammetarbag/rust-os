@@ -69,6 +69,7 @@ shell.run(b"jobs", [], absent=["Calisiyor"])
 shell.run(b"fg", ["boyle bir is yok"])
 
 # Arka plan işleri yanlış yerde kullanılırsa
-shell.run(b"echo a & echo b", ["sozdizimi hatasi"])
+# `&` artik satir ortasinda da calisir (roadmap-3 H2): ikisi de calismali, sirasi belirsiz
+shell.run(b"echo a & echo b", ["\na\n", "\nb\n"], absent=["sozdizimi hatasi"])
 
 sys.exit(shell.finish())

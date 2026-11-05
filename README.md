@@ -42,6 +42,7 @@ Uçtan uca testler QEMU'yu seri porttan sürer:
 
 ```sh
 python3 -I tests/shell_test.py   # kabuk, borular, yönlendirme, C programları
+python3 -I tests/script_test.py  # kabuk dili: değişken, $(...), glob, if/for/while, betik dosyası, #!
 python3 -I tests/tcc_test.py     # OS içinde tcc ile derleme (musl ve tcc kurulu olmalı)
 python3 -I tests/disk_test.py    # kalıcı disk: iki açılış, host'ta e2fsck/debugfs (diski sıfırlar)
 python3 -I tests/signal_test.py  # Ctrl-C ve sinyaller

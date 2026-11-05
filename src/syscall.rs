@@ -59,6 +59,7 @@ pub const EPIPE: i64 = -32;
 pub const ENAMETOOLONG: i64 = -36;
 pub const ENOSYS: i64 = -38;
 pub const ENOTEMPTY: i64 = -39;
+pub const ELOOP: i64 = -40;
 pub const ENOTSOCK: i64 = -88;
 pub const ECONNRESET: i64 = -104;
 pub const EISCONN: i64 = -106;

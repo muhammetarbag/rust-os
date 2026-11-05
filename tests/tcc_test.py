@@ -20,7 +20,7 @@ shell.run(b"ls /tmp", ["hi"])
 shell.run(b"/tmp/hi gunes", ["derleyici calisti: merhaba gunes (fib(20)=6765, uzunluk=5)", "[cikis kodu 7]"])
 
 # 2) Kabukta yazılan bir kaynağı derle (echo ile dosyaya yaz)
-shell.run(b"echo int main(){return 3;} > /tmp/t.c", [])
+shell.run(b"echo 'int main(){return 3;}' > /tmp/t.c", [])
 shell.run(b"cat /tmp/t.c", ["int main(){return 3;}"])
 shell.run(b"tcc -static -o /tmp/t /tmp/t.c", [], absent=["error", "ENOSYS"], timeout=120)
 shell.run(b"/tmp/t", ["[cikis kodu 3]"])
