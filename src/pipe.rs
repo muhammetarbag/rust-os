@@ -91,7 +91,7 @@ impl Handle for PipeReader {
     }
 
     fn stat(&self) -> Result<Stat, Errno> {
-        Ok(Stat { kind: Kind::Fifo, size: 0, mtime: 0 })
+        Ok(Stat { kind: Kind::Fifo, size: 0, mtime: 0, ino: 0, dev: 0 })
     }
 }
 
@@ -112,7 +112,7 @@ impl Handle for PipeWriter {
     }
 
     fn stat(&self) -> Result<Stat, Errno> {
-        Ok(Stat { kind: Kind::Fifo, size: 0, mtime: 0 })
+        Ok(Stat { kind: Kind::Fifo, size: 0, mtime: 0, ino: 0, dev: 0 })
     }
 
     /// Tamamı yazılana kadar bekler. Okuyucu kalmadıysa `EPIPE` döner ve yazana SIGPIPE gönderilir.

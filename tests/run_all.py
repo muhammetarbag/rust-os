@@ -13,12 +13,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.environ.get("LOG_DIR", "/tmp/rustos-tests")
 ALL = [
     "shell_test", "script_test", "tcc_test", "disk_test", "signal_test", "jobs_test", "net_test", "tcp_test", "poll_test", "dhcp_test",
-    "sigh_test", "jobctl_test", "tools_test", "cache_test", "stack_test", "kstack_test", "irq_test", "smp_test",
+    "sigh_test", "jobctl_test", "tools_test", "cache_test", "stack_test", "kstack_test", "irq_test", "smp_test", "busybox_test",
 ]
 
 
 def main():
     names = sys.argv[1:] or ALL
+    if not sys.argv[1:] and not os.path.exists(os.path.join(HERE, "..", "third_party", "busybox", "busybox")):
+        print("busybox kurulu degil (./tools/build-busybox.sh): busybox_test atlandi")
+        names = [name for name in names if name != "busybox_test"]
     os.makedirs(LOG_DIR, exist_ok=True)
     results = []
     for name in names:

@@ -234,10 +234,12 @@ pub fn deliver_pending(regs: &mut SigRegs, mut syscall: Option<(u64, i64)>) {
                     scheduler::exit_process(128 + SIGSEGV);
                 }
                 scheduler::enter_handler(signal, action.flags & SA_NODEFER != 0, action.flags & SA_RESETHAND != 0);
+                scheduler::end_suspend(true);
                 return;
             }
         }
     }
+    scheduler::end_suspend(false);
 }
 
 fn println_fault(signal: i32) {
@@ -475,6 +477,22 @@ pub fn sys_setitimer(which: u64, new: u64, old: u64) -> i64 {
         }
     }
     0
+}
+
+/// `rt_sigsuspend(maske*, 8)`: maskeyi geçici değiştirip bir sinyal gelene kadar uyur; her zaman `EINTR` ile döner.
+/// Özgün maske, işleyiciden `rt_sigreturn` ile dönülünce (ya da sinyal yok sayılırsa hemen) geri yüklenir.
+pub fn sys_rt_sigsuspend(set: u64, size: u64) -> i64 {
+    if size != 8 {
+        return EINVAL;
+    }
+    let Some(bytes) = process::copy_from_user(set, 8) else {
+        return EFAULT;
+    };
+    scheduler::begin_suspend(read_u64(&bytes, 0));
+    while !scheduler::has_pending_signal() {
+        scheduler::sleep(100_000);
+    }
+    EINTR
 }
 
 /// `pause`: bir sinyal gelene kadar uyur; her zaman `EINTR` ile döner.

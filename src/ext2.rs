@@ -1029,6 +1029,8 @@ impl Filesystem for Ext2 {
             kind: if raw.is_dir() { Kind::Dir } else { Kind::File },
             size: raw.size() as u64,
             mtime: raw.mtime() as u64,
+            ino: 0,
+            dev: 0,
         })
     }
 

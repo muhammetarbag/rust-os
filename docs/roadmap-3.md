@@ -40,14 +40,14 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
   `#!` satırı (çekirdekte `execve`), `if/then/else/fi`, `for ... in ...; do ...; done`, `while`.
 - Bitti ölçütü: OS içinde yazılan betik (`ed` ile) çalışır; koşul, döngü ve glob içeren betik doğru çıktıyı verir; `shell_test` düşmez.
 
-## H3. busybox uyumluluğu  <- SIRADA
+## H3. busybox uyumluluğu  <- BİTTİ (2026-11-05; `docs/notes/m23-busybox.md`, `tests/busybox_test.py`)
 - Statik musl ile busybox derle (`tools/build-busybox.sh`, indirme gerektirir; sağlama toplamı güvenilir bir referansla doğrulanamıyorsa
   roadmap-2'deki gibi not düşülür), initrd'ye `/bin/busybox` ve birkaç bağ (`ash`, `ls`, `grep`, `sed`, `awk`, `find`, `xargs`, `tar` ...).
 - Eksik syscall'lar bu işin çıktısıdır: çalıştır, düşen syscall'ı ekle, tekrarla.
 - Bitti ölçütü: `busybox ash` açılır; en az 15 applet (`sed`, `awk`, `find`, `xargs`, `tar`, `grep`, `sort`, `wc`, `cut`, `tr`, `diff` ...)
   kendi testlerini ana makinedeki çıktıyla karşılaştırarak geçer.
 
-## H4. Ağ cilası
+## H4. Ağ cilası  <- SIRADA
 - TCP Reno (yavaş başlangıç, tıkanıklık sakınma, hızlı kurtarma); `netdrop` ile kayıplı hatta ölçülebilir iyileşme.
 - Loopback (`127.0.0.1`): aynı makinede `httpd` + `wget`; ana makineye bağımlılığı olmayan test.
 - DHCP kira yenileme; DNS önbellek, CNAME takibi.
@@ -70,4 +70,5 @@ Sıra değişebilir: bir madde beklenenden pahalı çıkarsa burada not düşül
 |---|---|---|---|
 | H0 | 2026-11-05 | `3c85608` | `tests/run_all.py` |
 | H1 | 2026-11-05 | `2ad914e` | `poll`/`ppoll`/`select`/`pselect6`, tek süreçli `nc`, fd sınırı 256; 17/17 test |
+| H3 | 2026-11-05 | "busybox uyumlulugu" (git log) | busybox 1.36.1 (55 applet, ash) çalışıyor; `rt_sigsuspend`, `st_ino`, `chown`, `link` eklendi |
 | H2 | 2026-11-05 | "Kabuk betikleri" (git log) | kabuk dili (değişken, `$()`, glob, if/for/while, betik, `#!`), `exec` 96 argüman |

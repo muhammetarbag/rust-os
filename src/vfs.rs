@@ -32,6 +32,9 @@ pub struct Stat {
     pub size: u64,
     /// Son değişiklik zamanı (Unix saniyesi); zaman damgası tutmayan dosya sistemlerinde 0.
     pub mtime: u64,
+    /// i-node numarası ve dosya sistemi kimliği (`st_ino`, `st_dev`): dosya sistemleri 0 bırakır, `Resolved::stat` doldurur.
+    pub ino: u64,
+    pub dev: u64,
 }
 
 /// Her dosya sistemi türünün uygulaması gereken arayüz. İşlemler `i-node` numaralarıyla yapılır;
@@ -154,6 +157,16 @@ pub struct Resolved {
     pub inode: InodeId,
 }
 
+impl Resolved {
+    /// Dosya sistemi `stat`'ı artı i-node numarası ve dosya sistemi kimliği (aynı dosya aynı `(dev, ino)` verir).
+    pub fn stat(&self) -> Result<Stat, Errno> {
+        let mut stat = self.fs.stat(self.inode)?;
+        stat.ino = self.inode;
+        stat.dev = Arc::as_ptr(&self.fs) as *const () as u64;
+        Ok(stat)
+    }
+}
+
 pub fn resolve(path: &str) -> Result<Resolved, Errno> {
     let components = normalize(path)?;
     walk(&components)
@@ -250,8 +263,7 @@ pub fn set_mtime(path: &str, seconds: u64) -> Result<(), Errno> {
 }
 
 pub fn stat(path: &str) -> Result<Stat, Errno> {
-    let resolved = resolve(path)?;
-    resolved.fs.stat(resolved.inode)
+    resolve(path)?.stat()
 }
 
 /// Dosyanın tamamını okur (program yüklemek için).

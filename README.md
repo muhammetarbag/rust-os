@@ -58,6 +58,7 @@ python3 -I tests/cache_test.py   # ext2 blok önbelleği: aynı iş yükünde di
 python3 -I tests/stack_test.py   # kullanıcı yığını 8 MiB'a kadar büyür, sınır aşımı SIGSEGV, bellek sızmaz
 python3 -I tests/kstack_test.py  # çekirdek yığını koruma sayfası: taşma açık mesajla durur
 python3 -I tests/irq_test.py     # ağ kesmesi: aynı ping kesme açık/kapalı (µs hassasiyetli RTT)
+python3 -I tests/busybox_test.py  # busybox (./tools/build-busybox.sh): 141 satirlik betik ana makineyle ayni, etkilesimli ash
 python3 -I tests/smp_test.py     # QEMU -smp 2: ikinci çekirdek çalışıyor (nabız sayacı)
 ```
 

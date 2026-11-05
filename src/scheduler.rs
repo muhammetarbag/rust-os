@@ -134,6 +134,8 @@ pub struct SignalState {
     /// Durdurulduysa hangi sinyalle; `stop_reported`: ebeveyne `wait4(WUNTRACED)` ile bildirildi mi.
     stop_signal: i32,
     stop_reported: bool,
+    /// `sigsuspend` sırasında geçici maske kullanılıyorsa özgün maske (sinyal teslim edilince çerçeveye yazılır).
+    saved_mask: Option<u64>,
 }
 
 impl SignalState {
@@ -147,6 +149,7 @@ impl SignalState {
             alarm_interval: 0,
             stop_signal: 0,
             stop_reported: false,
+            saved_mask: None,
         }
     }
 
@@ -641,7 +644,31 @@ pub fn take_pending_signal() -> Option<(i32, SigAction, u64, u64)> {
     }
     let signal = ready.trailing_zeros() as i32 + 1;
     sig.pending &= !signal_bit(signal);
-    Some((signal, sig.actions[signal as usize], sig.fault_addr, sig.blocked))
+    Some((signal, sig.actions[signal as usize], sig.fault_addr, sig.saved_mask.unwrap_or(sig.blocked)))
+}
+
+/// `sigsuspend`: maskeyi geçici olarak `temp` yapar; özgün maske teslimata kadar saklanır.
+pub fn begin_suspend(temp: u64) {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    let sig = &mut scheduler.tasks[index].sig;
+    if sig.saved_mask.is_none() {
+        sig.saved_mask = Some(sig.blocked);
+    }
+    sig.blocked = temp & !UNBLOCKABLE;
+}
+
+/// Sinyal teslimi bitti. `handled`: işleyici çağrılıyor, çerçeve özgün maskeyi taşıyor (`sigreturn` geri yükler);
+/// değilse (sinyal yok sayıldı) özgün maske hemen geri yüklenir.
+pub fn end_suspend(handled: bool) {
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.index_of(scheduler.current);
+    let sig = &mut scheduler.tasks[index].sig;
+    if let Some(saved) = sig.saved_mask.take() {
+        if !handled {
+            sig.blocked = saved;
+        }
+    }
 }
 
 /// İşleyici çağrılırken: işleyicinin maskesi ve (SA_NODEFER yoksa) sinyalin kendisi bloklanır; SA_RESETHAND varsa varsayılana dönülür.

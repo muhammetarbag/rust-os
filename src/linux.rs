@@ -61,6 +61,13 @@ const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_RT_SIGRETURN: u64 = 15;
 const SYS_PAUSE: u64 = 34;
+const SYS_LINK: u64 = 86;
+const SYS_SYMLINK: u64 = 88;
+const SYS_CHOWN: u64 = 92;
+const SYS_FCHOWN: u64 = 93;
+const SYS_LCHOWN: u64 = 94;
+const SYS_FCHOWNAT: u64 = 260;
+const SYS_RT_SIGSUSPEND: u64 = 130;
 const SYS_ALARM: u64 = 37;
 const SYS_SETITIMER: u64 = 38;
 const SYS_TKILL: u64 = 200;
@@ -459,7 +466,9 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_MPROTECT => result(sys_mprotect(a, b, c)),
         SYS_BRK => sys_brk(a),
         SYS_MREMAP => ENOMEM, // musl realloc bu durumda kopyalayarak devam eder
-        SYS_MADVISE | SYS_SIGALTSTACK | SYS_CHMOD | SYS_FCHMOD => 0,
+        // Sahiplik/izin kavramı yok: chmod/chown kabul edilir ve yok sayılır. Sabit/sembolik bağ yok: EPERM (bağ desteklemeyen dosya sistemleri gibi).
+        SYS_MADVISE | SYS_SIGALTSTACK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN | SYS_FCHOWNAT => 0,
+        SYS_LINK | SYS_SYMLINK => crate::syscall::EPERM,
         SYS_RT_SIGACTION => crate::signal::sys_rt_sigaction(a, b, c, d),
         SYS_RT_SIGPROCMASK => crate::signal::sys_rt_sigprocmask(a, b, c, d),
         SYS_RT_SIGRETURN => crate::signal::sys_sigreturn(frame),
@@ -468,6 +477,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_SELECT => result(crate::poll::sys_select(a, b, c, d, e)),
         SYS_PSELECT6 => result(crate::poll::sys_pselect6(a, b, c, d, e)),
         SYS_PAUSE => crate::signal::sys_pause(),
+        SYS_RT_SIGSUSPEND => crate::signal::sys_rt_sigsuspend(a, b),
         SYS_ALARM => crate::signal::sys_alarm(a),
         SYS_SETITIMER => crate::signal::sys_setitimer(a, b, c),
         SYS_TKILL => result(sys_kill(a as i64, b as i64)),

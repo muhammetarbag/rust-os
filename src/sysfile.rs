@@ -29,6 +29,8 @@ fn encode_stat(stat: vfs::Stat) -> [u8; 144] {
         Kind::Fifo => S_IFIFO | 0o600,
     };
     let mut bytes = [0u8; 144];
+    bytes[0..8].copy_from_slice(&stat.dev.to_le_bytes()); // st_dev
+    bytes[8..16].copy_from_slice(&stat.ino.to_le_bytes()); // st_ino
     bytes[16..24].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
     bytes[24..28].copy_from_slice(&mode.to_le_bytes()); // st_mode
     bytes[48..56].copy_from_slice(&stat.size.to_le_bytes()); // st_size

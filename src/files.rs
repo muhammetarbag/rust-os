@@ -156,7 +156,7 @@ impl Handle for Console {
     }
 
     fn stat(&self) -> Result<Stat, Errno> {
-        Ok(Stat { kind: Kind::Char, size: 0, mtime: 0 })
+        Ok(Stat { kind: Kind::Char, size: 0, mtime: 0, ino: 0, dev: 0 })
     }
 
     fn is_tty(&self) -> bool {
@@ -228,7 +228,7 @@ impl Handle for FileHandle {
     }
 
     fn stat(&self) -> Result<Stat, Errno> {
-        self.resolved.fs.stat(self.resolved.inode)
+        self.resolved.stat()
     }
 
     fn set_size(&self, size: u64) -> Result<(), Errno> {

@@ -85,8 +85,8 @@ impl Filesystem for TarFs {
     fn stat(&self, inode: InodeId) -> Result<Stat, Errno> {
         let node = self.node(inode)?;
         Ok(match node.kind {
-            Kind::Dir => Stat { kind: Kind::Dir, size: node.children.len() as u64, mtime: 0 },
-            _ => Stat { kind: Kind::File, size: node.data.len() as u64, mtime: 0 },
+            Kind::Dir => Stat { kind: Kind::Dir, size: node.children.len() as u64, mtime: 0, ino: 0, dev: 0 },
+            _ => Stat { kind: Kind::File, size: node.data.len() as u64, mtime: 0, ino: 0, dev: 0 },
         })
     }
 

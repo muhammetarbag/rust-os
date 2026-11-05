@@ -88,8 +88,8 @@ impl Filesystem for RamFs {
         let inner = self.inner.lock();
         let mtime = inner.mtimes.get(inode as usize).copied().unwrap_or(0);
         Ok(match inner.node(inode)? {
-            Node::File(data) => Stat { kind: Kind::File, size: data.len() as u64, mtime },
-            Node::Dir(entries) => Stat { kind: Kind::Dir, size: entries.len() as u64, mtime },
+            Node::File(data) => Stat { kind: Kind::File, size: data.len() as u64, mtime, ino: 0, dev: 0 },
+            Node::Dir(entries) => Stat { kind: Kind::Dir, size: entries.len() as u64, mtime, ino: 0, dev: 0 },
         })
     }
 

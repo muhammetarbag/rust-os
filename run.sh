@@ -45,6 +45,15 @@ if [ -x "$TCC/bin/tcc" ] && [ -d "$ROOTFS/usr/lib" ]; then
     cp user/c-src/*.c "$ROOTFS/usr/share/src/"
 fi
 
+# busybox (./tools/build-busybox.sh): /bin/busybox olarak girer; applet'ler "busybox <applet>" ile ya da "busybox ash" içinden çağrılır
+if [ -x third_party/busybox/busybox ]; then
+    cp third_party/busybox/busybox "$ROOTFS/bin/busybox"
+fi
+
+# Testlerin OS icinde calistirdigi betikler
+mkdir -p "$ROOTFS/usr/share/test"
+cp tests/data/*.sh "$ROOTFS/usr/share/test/"
+
 ESP=target/esp
 rm -rf "$ESP"
 mkdir -p "$ESP/EFI/BOOT" "$ESP/boot"
