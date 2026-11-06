@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-cargo build
+cargo build ${KERNEL_FEATURES:+--features "$KERNEL_FEATURES"}
 KERNEL=target/x86_64-unknown-none/debug/kernel
 
 (cd user && cargo build --release)

@@ -1,0 +1,55 @@
+--- /home/muhammet/.claude/jobs/72f15300/tmp/exp-d/src/scheduler.rs	2026-11-05 19:50:01.596284467 +0300
++++ /home/muhammet/.claude/jobs/72f15300/tmp/exp-e/src/scheduler.rs	2026-11-05 20:26:54.523716430 +0300
+@@ -18,7 +18,7 @@
+ 
+ const TASKS_RESERVED: usize = 32;
+ const BOOT_TASK_ID: u64 = 0;
+-#[cfg(feature = "race-probe")]
++#[cfg(any(feature = "race-probe", feature = "race-filter"))]
+ const RACE_RSP_POISON: u64 = 0xDEAD_5C4E_D000_0001;
+ #[cfg(feature = "race-widen")]
+ const RACE_WIDEN_SPINS: u32 = 2000;
+@@ -239,7 +239,16 @@
+                 panic!("race-probe: reap, yigini hala terk edilmemis olu gorevi serbest birakiyor (id={})", task.id);
+             }
+         }
+-        self.tasks.retain(|task| task.state != State::Dead || currents.contains(&task.id));
++        self.tasks.retain(|task| {
++            #[cfg(feature = "race-filter")]
++            {
++                let rsp = unsafe { (&raw const task.rsp).read_volatile() };
++                if rsp == RACE_RSP_POISON {
++                    return true;
++                }
++            }
++            task.state != State::Dead || currents.contains(&task.id)
++        });
+     }
+ 
+     fn add(&mut self, mut task: Task) -> u64 {
+@@ -1065,6 +1074,13 @@
+                 let index = (current_index + offset) % count;
+                 let task = &scheduler.tasks[index];
+                 let cpu_matches = task.pinned_cpu.is_none_or(|p| p == cpu_id);
++                #[cfg(feature = "race-filter")]
++                let cpu_matches = cpu_matches && (task.state != State::Ready || {
++                    let rsp = unsafe { (&raw const task.rsp).read_volatile() };
++                    let not_on_other_cpu = task.id == BOOT_TASK_ID
++                        || !scheduler.current.iter().enumerate().any(|(other_cpu, &cur_id)| other_cpu != cpu_id && cur_id == task.id);
++                    rsp != RACE_RSP_POISON && not_on_other_cpu
++                });
+                 if task.idle == idle_pass && cpu_matches && (task.state == State::Ready || task.state == State::Running(cpu_id)) {
+                     next_index = Some(index);
+                     break 'search;
+@@ -1130,7 +1146,10 @@
+                 if new_rsp == RACE_RSP_POISON {
+                     panic!("race-probe: cpu={} rsp'si henuz kaydedilmemis gorevi secti (id={})", cpu_id, scheduler.tasks[next_index].id);
+                 }
+-                unsafe { old_rsp.write_volatile(RACE_RSP_POISON) };
++            }
++            #[cfg(any(feature = "race-probe", feature = "race-filter"))]
++            unsafe {
++                old_rsp.write_volatile(RACE_RSP_POISON);
+             }
+             Some((old_rsp, new_rsp, prev_bkl, next_bkl))
+         }

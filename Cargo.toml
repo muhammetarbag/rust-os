@@ -3,6 +3,12 @@ name = "kernel"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Yalnızca tests/smp_race_test.py için: schedule() yarışını doğrudan yakalar.
+race-probe = []
+# race-probe'a ek olarak yarış penceresini yapay olarak genişletir (erişilebilirlik kanıtı, sıklık ölçümü değil).
+race-widen = ["race-probe"]
+
 [dependencies]
 font8x8 = { version = "0.3.1", default-features = false }
 limine = "=0.5.0"

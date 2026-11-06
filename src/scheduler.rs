@@ -18,6 +18,10 @@ use crate::{cpu, pit, smp};
 
 const TASKS_RESERVED: usize = 32;
 const BOOT_TASK_ID: u64 = 0;
+#[cfg(feature = "race-probe")]
+const RACE_RSP_POISON: u64 = 0xDEAD_5C4E_D000_0001;
+#[cfg(feature = "race-widen")]
+const RACE_WIDEN_SPINS: u32 = 2000;
 
 // Kaydedilen yazmaçlar System V ABI'ye göre "callee-saved" olanlardır; diğerlerini
 // çağıran zaten kaydetmiştir. Yeni bir görevin ilk çalışması da bu çerçeveyi
@@ -228,6 +232,13 @@ impl Scheduler {
     /// Ölü görevleri (şu an herhangi bir CPU'da koşanlar hariç) listeden çıkarır; yığınları serbest kalır.
     fn reap(&mut self) {
         let currents = self.current;
+        #[cfg(feature = "race-probe")]
+        for task in self.tasks.iter() {
+            let rsp = unsafe { (&raw const task.rsp).read_volatile() };
+            if task.state == State::Dead && !currents.contains(&task.id) && rsp == RACE_RSP_POISON {
+                panic!("race-probe: reap, yigini hala terk edilmemis olu gorevi serbest birakiyor (id={})", task.id);
+            }
+        }
         self.tasks.retain(|task| task.state != State::Dead || currents.contains(&task.id));
     }
 
@@ -1105,12 +1116,32 @@ fn schedule() {
 
             let old_rsp = &raw mut scheduler.tasks[current_index].rsp;
             let new_rsp = scheduler.tasks[next_index].rsp;
+            // switch_context gerçek değeri yazana kadar rsp zehirli kalır: başka CPU bu değeri görürse yarış kanıtlanır.
+            #[cfg(feature = "race-probe")]
+            {
+                let id = scheduler.tasks[next_index].id;
+                if id != BOOT_TASK_ID {
+                    for (other_cpu, &cur_id) in scheduler.current.iter().enumerate() {
+                        if other_cpu != cpu_id && cur_id == id {
+                            panic!("race-probe: cpu={} baska cpu'da hala calisan gorevi secti (id={})", cpu_id, id);
+                        }
+                    }
+                }
+                if new_rsp == RACE_RSP_POISON {
+                    panic!("race-probe: cpu={} rsp'si henuz kaydedilmemis gorevi secti (id={})", cpu_id, scheduler.tasks[next_index].id);
+                }
+                unsafe { old_rsp.write_volatile(RACE_RSP_POISON) };
+            }
             Some((old_rsp, new_rsp, prev_bkl, next_bkl))
         }
     };
     if let Some((old_rsp, new_rsp, prev_bkl, _next_bkl)) = switch {
         if prev_bkl > 0 {
             crate::bkl::BKL.raw_unlock_tagged("schedule");
+        }
+        #[cfg(feature = "race-widen")]
+        for _ in 0..RACE_WIDEN_SPINS {
+            core::hint::spin_loop();
         }
         unsafe { switch_context(old_rsp, new_rsp) };
         let cpu_id = smp::current_cpu_id();
