@@ -78,6 +78,9 @@ struct Task {
     id: u64,
     state: State,
     rsp: u64,
+    /// Bu görevi seçmiş CPU. `rsp`'si `switch_context` içinde kaydedilene kadar başka
+    /// CPU'lar görevi seçemez; `finish_task_switch` temizler (Linux `on_cpu`).
+    on_cpu: Option<usize>,
     kernel_stack_top: u64,
     _kernel_stack: Option<KernelStack>,
     aspace: Option<AddressSpace>,
@@ -201,12 +204,17 @@ impl UserMemory {
 struct Scheduler {
     tasks: Vec<Box<Task>>,
     current: [u64; smp::MAX_CPUS],
+    /// Bu CPU'da süren, henüz tamamlanmamış bağlam değişimi: (bırakılan, geçilen) görev.
+    /// `current` yalnızca değişim tamamlanınca güncellenir; `finish_task_switch` bunu
+    /// kullanıp `current`'ı ilerletir ve bırakılan görevin `on_cpu`'sunu temizler.
+    switching: [Option<(u64, u64)>; smp::MAX_CPUS],
     next_id: u64,
 }
 
 static SCHEDULER: SpinLock<Scheduler> = SpinLock::new(Scheduler {
     tasks: Vec::new(),
     current: [BOOT_TASK_ID; smp::MAX_CPUS],
+    switching: [None; smp::MAX_CPUS],
     next_id: 1,
 });
 
@@ -239,7 +247,27 @@ impl Scheduler {
                 panic!("race-probe: reap, yigini hala terk edilmemis olu gorevi serbest birakiyor (id={})", task.id);
             }
         }
-        self.tasks.retain(|task| task.state != State::Dead || currents.contains(&task.id));
+        // `on_cpu` olan ölü görevin `rsp`'si henüz kaydedilmemiş olabilir: yığını (ve kutuyu)
+        // serbest bırakırsak `switch_context` serbest belleğe yazar.
+        self.tasks.retain(|task| task.state != State::Dead || currents.contains(&task.id) || task.on_cpu.is_some());
+    }
+
+    /// Bir CPU bağlam değiştirdikten sonra çağrılır: bıraktığı görevin `rsp`'si artık kayıtlı,
+    /// görev başka CPU'lar tarafından seçilebilir. `current` burada ilerletilir, çünkü
+    /// değişimden önce ilerletmek "bu CPU şu an şu görevi koşuyor" bilgisini yanlış yapar:
+    /// ölü görevin yığını hâlâ üzerinde ve `reap` onu serbest bırakmamalı.
+    fn finish_switch(&mut self, cpu_id: usize) {
+        let Some((prev, next)) = self.switching[cpu_id].take() else {
+            return;
+        };
+        self.current[cpu_id] = next;
+        unsafe {
+            smp::PER_CPU[cpu_id].current_task_id = next;
+        }
+        if let Some(index) = self.tasks.iter().position(|task| task.id == prev) {
+            debug_assert_eq!(self.tasks[index].on_cpu, Some(cpu_id));
+            self.tasks[index].on_cpu = None;
+        }
     }
 
     fn add(&mut self, mut task: Task) -> u64 {
@@ -270,6 +298,7 @@ pub fn init() {
             id: BOOT_TASK_ID,
             state: State::Running(0),
             rsp: 0,
+            on_cpu: Some(0),
             kernel_stack_top: 0,
             _kernel_stack: None,
             aspace: None,
@@ -297,6 +326,7 @@ pub fn init_ap(cpu_id: usize) {
         id: 0,
         state: State::Running(cpu_id),
         rsp: 0,
+        on_cpu: Some(cpu_id),
         kernel_stack_top: top,
         _kernel_stack: Some(stack),
         aspace: None,
@@ -347,6 +377,7 @@ fn spawn_thread(entry: fn(), idle: bool, pinned_cpu: Option<usize>) -> u64 {
         id: 0,
         state: State::Ready,
         rsp,
+        on_cpu: None,
         kernel_stack_top: top,
         _kernel_stack: Some(stack),
         aspace: None,
@@ -386,6 +417,7 @@ pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame
         id: 0,
         state: State::Ready,
         rsp,
+        on_cpu: None,
         kernel_stack_top: top,
         _kernel_stack: Some(stack),
         aspace: Some(aspace),
@@ -405,8 +437,19 @@ pub fn spawn_user(aspace: AddressSpace, parent: Option<u64>, frame: SyscallFrame
     id
 }
 
+/// `switch_context` dönüşünde, o bağlam değişimini yapan CPU'da çağrılır: bu CPU'nun
+/// bıraktığı görevin `rsp`'si artık kayıtlı olduğuna göre `on_cpu` temizlenebilir.
+/// İlk kez çalışan görevler `switch_context`'ten dönmedikleri için aynı çağrıyı kendi
+/// giriş yollarında (`task_start`, `syscall::user_start`) yapar.
+#[unsafe(no_mangle)]
+pub extern "C" fn finish_task_switch() {
+    let cpu_id = smp::current_cpu_id();
+    SCHEDULER.lock().finish_switch(cpu_id);
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn task_start(entry: usize) -> ! {
+    finish_task_switch();
     cpu::enable_interrupts();
     let entry: fn() = unsafe { core::mem::transmute(entry) };
     entry();
@@ -1065,7 +1108,9 @@ fn schedule() {
                 let index = (current_index + offset) % count;
                 let task = &scheduler.tasks[index];
                 let cpu_matches = task.pinned_cpu.is_none_or(|p| p == cpu_id);
-                if task.idle == idle_pass && cpu_matches && (task.state == State::Ready || task.state == State::Running(cpu_id)) {
+                // Başka bir CPU'nun elindeki görevin `rsp`'si bayat olabilir; seçilmez.
+                let free = task.on_cpu.is_none_or(|cpu| cpu == cpu_id);
+                if task.idle == idle_pass && cpu_matches && free && (task.state == State::Ready || task.state == State::Running(cpu_id)) {
                     next_index = Some(index);
                     break 'search;
                 }
@@ -1089,10 +1134,13 @@ fn schedule() {
                 scheduler.tasks[current_index].state = State::Ready;
             }
             scheduler.tasks[next_index].state = State::Running(cpu_id);
-            scheduler.current[cpu_id] = scheduler.tasks[next_index].id;
-            unsafe {
-                smp::PER_CPU[cpu_id].current_task_id = scheduler.tasks[next_index].id;
-            }
+            // Giden görev, `rsp`'si `switch_context` içinde kaydedilene kadar başka CPU'lara
+            // kapalı kalır (ve `current`'ta kalmaya devam eder); gelen göreve bu CPU'nun
+            // sahipliği yazılır. `current`/`current_task_id` `finish_task_switch`'te ilerler.
+            // Kayıt üzerine yazılırsa giden görev sonsuza kadar `on_cpu` kalırdı.
+            debug_assert!(scheduler.switching[cpu_id].is_none());
+            scheduler.switching[cpu_id] = Some((scheduler.tasks[current_index].id, scheduler.tasks[next_index].id));
+            scheduler.tasks[next_index].on_cpu = Some(cpu_id);
 
             // Yeni görevin adres alanı ve ring 3'ten dönüş yığını. Kernel yarısı tüm
             // adres alanlarında aynı olduğundan şu anki yığında çalışmaya devam edebiliriz.
@@ -1114,6 +1162,9 @@ fn schedule() {
             }
             syscall::write_fs_base(scheduler.tasks[next_index].memory.fs_base);
 
+            // `tasks` `Vec<Box<Task>>` olduğundan bu adres `Vec` yeniden ayrılsa da taşınmaz:
+            // `switch_context` kilidi bıraktıktan sonra `rsp`'yi buraya yazar. Kutunun kendisi
+            // `reap` tarafından serbest bırakılmaz, çünkü giden görev `on_cpu` ile işaretlidir.
             let old_rsp = &raw mut scheduler.tasks[current_index].rsp;
             let new_rsp = scheduler.tasks[next_index].rsp;
             // switch_context gerçek değeri yazana kadar rsp zehirli kalır: başka CPU bu değeri görürse yarış kanıtlanır.
@@ -1144,6 +1195,7 @@ fn schedule() {
             core::hint::spin_loop();
         }
         unsafe { switch_context(old_rsp, new_rsp) };
+        finish_task_switch();
         let cpu_id = smp::current_cpu_id();
         let cur_bkl = unsafe { smp::PER_CPU[cpu_id].bkl_depth };
         if cur_bkl > 0 {

@@ -130,6 +130,7 @@ global_asm!(
 
     .global user_start
     user_start:
+        call finish_task_switch
         call bkl_raw_lock
         jmp syscall_exit_path
     "#
