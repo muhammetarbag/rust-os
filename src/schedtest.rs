@@ -57,8 +57,9 @@ pub fn run() {
     println!("[ok] scheduler: gorevler bitince exit ile sonlandi");
 
     // Uyuyan görev: 3 kez 20 tick bekler; toplam süre ~60 tick olmalı.
-    scheduler::spawn(sleeper);
+    // Saat görev başlatılmadan okunmalı: görev başka CPU'da anında başlayıp ilk uykusuna girebilir.
     let start = pit::ticks();
+    scheduler::spawn(sleeper);
     wait_until(200, || SLEEP_WAKES.load(Ordering::Relaxed) == 3);
     let elapsed = pit::ticks() - start;
     assert!((60..90).contains(&elapsed), "uyku suresi beklenmedik: {} tick", elapsed);

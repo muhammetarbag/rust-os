@@ -91,11 +91,31 @@ Ortam notu: bu oturumda `RUSTUP_TOOLCHAIN=1.100.0` ve `python3` bir mise shim'i;
 `x86_64-unknown-none` hedefi kurulu değil, shim değişkeni 1.100.0'a sıfırlıyor. Testler
 `env RUSTUP_TOOLCHAIN=1.99.1 /usr/bin/python3 -I ...` ile koşuldu (hedefi kurulu tek toolchain).
 
+## Ölçüm (M30)
+
+SMP 4, KVM, 6 işçi, 500 tur, açılış başına 2 tur. Kollar sırayla koştu (M29'da aynı anda).
+
+| Kol | Temiz açılış | Panikler |
+|---|---|---|
+| yoklamasız | 7/8 | `uyku suresi beklenmedik: 59 tick` ×1 (schedtest.rs:64) |
+| race-probe | 7/8 | `uyku suresi beklenmedik: 59 tick` ×1 (schedtest.rs:64) |
+
+- Temiz 14 açılışın hepsinde `schedstress` iki turu `hata=0` ile bitirdi; açılış süreleri 378-413 sn.
+  Yarış paniği, BKL DEADLOCK, GPF ve sayfa hatası hiç çıkmadı; M29'da aynı yüklerde bu paniklerin
+  hepsi görülmüştü.
+- İki düşüş de yarış değil, `schedtest.rs:64` süre kontrolünün yanlış pozitifi; ikisi de açılışta,
+  stres testine gelmeden düştü. `start` görev başlatıldıktan sonra okunduğu için uyuyan görev başka
+  CPU'da ilk uykusuna girmeden saat okunabiliyordu. Bu commit'te düzeltildi: `start` artık `spawn`'dan
+  önce okunuyor.
+- Sınır: örnek küçük (kol başına 8 açılış) ve kollar sırayla koştu; M29'un eşzamanlı koşusuyla
+  birebir aynı maruz kalma değil.
+
 ## Açık kalanlar
 
 - BKL DEADLOCK panikleri: yarışın sonucu olduğu **hipotezi** güçlendi (aynı görev iki CPU'da
-  koşarken görev başına `bkl_depth` muhasebesi iki kez uygulanıyordu), ama bu turda o kollar
-  koşulmadı; ölçüm orkestratörde.
+  koşarken görev başına `bkl_depth` muhasebesi iki kez uygulanıyordu): M30 ölçümünde 14 temiz
+  açılışta hiç görülmedi. Nedensellik yine de kanıtlanmadı.
 - SMP 4'ün SMP 1'e göre yavaşlığı incelenmedi (KVM'siz TCG açılışları bu ortamda zaten 1-2 dk).
-- `schedtest.rs:64`: `start = pit::ticks()` görev başlatıldıktan sonra okunuyor; yük altında
-  "uyku suresi beklenmedik" yanlış pozitifi verebilir. Dokunulmadı.
+- `schedtest.rs:64`: **düzeltildi.** `start = pit::ticks()` görev başlatıldıktan sonra okunuyordu ve
+  yük altında "uyku suresi beklenmedik" yanlış pozitifi veriyordu (M30'da 16 açılışın 2'si). `start`
+  artık `spawn`'dan önce okunuyor; 60..90 aralığı ve 3x20 tick değişmedi.
