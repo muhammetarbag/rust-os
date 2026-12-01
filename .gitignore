@@ -2,3 +2,4 @@
 /user/target
 /third_party
 __pycache__/
+.claude/

@@ -1,0 +1,18 @@
+baslangic 2026-11-27 05:31:33
+== yoklamasiz-1 cikis=0 sure=413s tur=1 sonuc=bitti sure=206.3s schedstress bitti hata=0 tur=2 sonuc=bitti sure=198.1s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== yoklamasiz-2 cikis=0 sure=410s tur=1 sonuc=bitti sure=200.7s schedstress bitti hata=0 tur=2 sonuc=bitti sure=201.6s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== yoklamasiz-3 cikis=0 sure=396s tur=1 sonuc=bitti sure=194.1s schedstress bitti hata=0 tur=2 sonuc=bitti sure=193.3s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== yoklamasiz-4 cikis=0 sure=409s tur=1 sonuc=bitti sure=197.8s schedstress bitti hata=0 tur=2 sonuc=bitti sure=203.0s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== yoklamasiz-5 cikis=0 sure=405s tur=1 sonuc=bitti sure=197.5s schedstress bitti hata=0 tur=2 sonuc=bitti sure=199.6s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== yoklamasiz-6 cikis=0 sure=399s tur=1 sonuc=bitti sure=197.0s schedstress bitti hata=0 tur=2 sonuc=bitti sure=192.9s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== yoklamasiz-7 cikis=1 sure=12s acilis sonuc=panik PANIC: panicked at src/schedtest.rs:64:5: uyku suresi beklenmedik: 59 tick [HATA] panik 
+== yoklamasiz-8 cikis=0 sure=410s tur=1 sonuc=bitti sure=198.0s schedstress bitti hata=0 tur=2 sonuc=bitti sure=204.9s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== race-probe-1 cikis=1 sure=14s acilis sonuc=panik PANIC: panicked at src/schedtest.rs:64:5: uyku suresi beklenmedik: 59 tick [HATA] panik 
+== race-probe-2 cikis=0 sure=396s tur=1 sonuc=bitti sure=191.9s schedstress bitti hata=0 tur=2 sonuc=bitti sure=195.9s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== race-probe-3 cikis=0 sure=408s tur=1 sonuc=bitti sure=201.8s schedstress bitti hata=0 tur=2 sonuc=bitti sure=197.7s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== race-probe-4 cikis=0 sure=389s tur=1 sonuc=bitti sure=191.3s schedstress bitti hata=0 tur=2 sonuc=bitti sure=190.1s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== race-probe-5 cikis=0 sure=382s tur=1 sonuc=bitti sure=186.8s schedstress bitti hata=0 tur=2 sonuc=bitti sure=187.2s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== race-probe-6 cikis=0 sure=380s tur=1 sonuc=bitti sure=186.3s schedstress bitti hata=0 tur=2 sonuc=bitti sure=185.4s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== race-probe-7 cikis=0 sure=389s tur=1 sonuc=bitti sure=191.8s schedstress bitti hata=0 tur=2 sonuc=bitti sure=189.9s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+== race-probe-8 cikis=0 sure=378s tur=1 sonuc=bitti sure=182.8s schedstress bitti hata=0 tur=2 sonuc=bitti sure=187.0s schedstress bitti hata=0 [ok]   yaris yakalanmadi 
+bitis 2026-11-27 07:04:43
