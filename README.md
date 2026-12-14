@@ -148,4 +148,5 @@ limits it.
 - `docs/roadmap-2.md`: A to F; section 2 is the architecture map this table is taken from, section 4 the gap
   list.
 - `docs/roadmap-3.md`: H0 to H6 and the ledger of finished items.
+- `docs/roadmap-4.md`: I0 to I7, the next roadmap (cleanup/baseline, VMA/mprotect/file mmap, termios/ANSI/PTY, /proc/AF_UNIX/epoll, pthreads/futex, BKL removal, WAL/TX IRQ/SACK, dynamic linking).
 - `docs/notes/`: one note per milestone (M29/M30 cover the SMP scheduler race), in Turkish, with the design reasoning and the test evidence.

@@ -1,6 +1,6 @@
 # Yol haritası 3
 
-`docs/roadmap.md` (M0-M9) ve `docs/roadmap-2.md` (A-F) tamamen bitti. Bu dosya sıradaki yolu tutar. Sıra Claude'un önerisidir
+`docs/roadmap.md` (M0-M9) ve `docs/roadmap-2.md` (A-F) tamamen bitti. H0-H6 ve M29-M30 tamamlandı; sıradaki yol için `docs/roadmap-4.md` dosyasına bakın. Bu dosya tarihsel yolu tutar. Sıra Claude'un önerisidir
 (kullanıcı "bir süre senin önerilerinle gidelim" dedi, 2026-11-05); çalışma biçimi roadmap-2 bölüm 5 başındakiyle aynı:
 küçük adımlar, gerçek karşı tarafla test, testi bilerek bozup düştüğünü görme, `docs/notes/` altına not, README/roadmap/hafıza
 güncelleme, commit. `main`'e merge, push ve sistem paketi kurulumu hâlâ kullanıcıya sorulur.

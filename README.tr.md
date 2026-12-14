@@ -68,7 +68,7 @@ python3 -I tests/smp_test.py     # QEMU -smp 2: ikinci çekirdek çalışıyor (
 ```
 
 Hepsini sırayla koşturup özet almak için: `python3 -I tests/run_all.py` (ya da `run_all.py shell_test tcp_test` ile seçerek).
-Yol haritası: `docs/roadmap-3.md`.
+Yol haritası: `docs/roadmap-4.md` (bitenler: `docs/roadmap.md`, `docs/roadmap-2.md`, `docs/roadmap-3.md`).
 
 ## Dizin yapısı
 
