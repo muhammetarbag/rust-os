@@ -76,6 +76,10 @@ impl Inner {
 }
 
 impl Filesystem for RamFs {
+    fn fs_type(&self) -> &'static str {
+        "tmpfs"
+    }
+
     fn root(&self) -> InodeId {
         0
     }
@@ -145,7 +149,7 @@ impl Filesystem for RamFs {
         inner.nodes.push(Some(match kind {
             Kind::File => Node::File(Vec::new()),
             Kind::Dir => Node::Dir(Vec::new()),
-            Kind::Char | Kind::Fifo => return Err(EINVAL),
+            Kind::Char | Kind::Fifo | Kind::Symlink => return Err(EINVAL),
         }));
         inner.mtimes.push(time::now());
         if let Some(Some(Node::Dir(entries))) = inner.nodes.get_mut(dir as usize) {

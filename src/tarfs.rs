@@ -70,6 +70,10 @@ impl TarFs {
 }
 
 impl Filesystem for TarFs {
+    fn fs_type(&self) -> &'static str {
+        "rootfs"
+    }
+
     fn root(&self) -> InodeId {
         0
     }

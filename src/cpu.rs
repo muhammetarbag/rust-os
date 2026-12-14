@@ -39,6 +39,11 @@ pub fn read_cr2() -> u64 {
     value
 }
 
+pub fn cpuid(leaf: u32) -> [u32; 4] {
+    let result = core::arch::x86_64::__cpuid(leaf);
+    [result.eax, result.ebx, result.ecx, result.edx]
+}
+
 pub const MSR_APIC_BASE: u32 = 0x0000_001B;
 pub const MSR_FS_BASE: u32 = 0xC000_0100;
 pub const MSR_GS_BASE: u32 = 0xC000_0101;

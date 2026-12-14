@@ -76,6 +76,9 @@ enum State {
 
 struct Task {
     id: u64,
+    name: String,
+    argv: Vec<String>,
+    start_ticks: u64,
     state: State,
     rsp: u64,
     /// Bu görevi seçmiş CPU. `rsp`'si `switch_context` içinde kaydedilene kadar başka
@@ -96,6 +99,22 @@ struct Task {
     pgid: u64,
     /// Bekleyen sinyaller, maske, işleyiciler, alarm.
     sig: SignalState,
+}
+
+#[derive(Clone)]
+pub struct TaskSnapshot {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub pgid: u64,
+    pub state: &'static str,
+    pub name: String,
+    pub argv: Vec<String>,
+    pub start_ticks: u64,
+    pub brk_start: u64,
+    pub brk: u64,
+    pub vmas: Vec<Vma>,
+    pub image_maps: Vec<crate::elf::Segment>,
+    pub fd_count: usize,
 }
 
 /// Sinyal numaraları Linux ile aynıdır.
@@ -241,6 +260,7 @@ pub struct UserMemory {
     pub brk_start: u64,
     pub brk: u64,
     pub vmas: Vec<Vma>,
+    pub image_maps: Vec<crate::elf::Segment>,
     pub fs_base: u64,
 }
 
@@ -252,6 +272,17 @@ impl UserMemory {
             brk_start,
             brk: brk_start,
             vmas: Vec::new(),
+            image_maps: Vec::new(),
+            fs_base: 0,
+        }
+    }
+
+    pub fn with_image_maps(brk_start: u64, image_maps: Vec<crate::elf::Segment>) -> Self {
+        Self {
+            brk_start,
+            brk: brk_start,
+            vmas: Vec::new(),
+            image_maps,
             fs_base: 0,
         }
     }
@@ -437,6 +468,9 @@ pub fn init() {
         scheduler.tasks.reserve(TASKS_RESERVED);
         scheduler.tasks.push(Box::new(Task {
             id: BOOT_TASK_ID,
+            name: String::from("kernel"),
+            argv: Vec::new(),
+            start_ticks: pit::ticks(),
             state: State::Running(0),
             rsp: 0,
             on_cpu: Some(0),
@@ -465,6 +499,9 @@ pub fn init_ap(cpu_id: usize) {
     let mut scheduler = SCHEDULER.lock();
     let idle_id = scheduler.add(Task {
         id: 0,
+        name: String::from("idle"),
+        argv: Vec::new(),
+        start_ticks: pit::ticks(),
         state: State::Running(cpu_id),
         rsp: 0,
         on_cpu: Some(cpu_id),
@@ -524,6 +561,9 @@ fn spawn_thread(entry: fn(), idle: bool, pinned_cpu: Option<usize>) -> u64 {
 
     let id = SCHEDULER.lock().add(Task {
         id: 0,
+        name: String::from("kernel"),
+        argv: Vec::new(),
+        start_ticks: pit::ticks(),
         state: State::Ready,
         rsp,
         on_cpu: None,
@@ -556,6 +596,8 @@ pub fn spawn_user(
     cwd: String,
     memory: UserMemory,
     pgid: u64,
+    name: String,
+    argv: Vec<String>,
 ) -> u64 {
     let (stack, top) = alloc_stack();
     let frame_address = top - size_of::<SyscallFrame>() as u64;
@@ -580,6 +622,9 @@ pub fn spawn_user(
         .map_or_else(SignalState::new, |task| task.sig.fork_copy());
     let id = scheduler.add(Task {
         id: 0,
+        name,
+        argv,
+        start_ticks: pit::ticks(),
         state: State::Ready,
         rsp,
         on_cpu: None,
@@ -600,6 +645,51 @@ pub fn spawn_user(
     drop(scheduler);
     crate::lapic::send_resched_ipi();
     id
+}
+
+pub fn current_process_metadata() -> (String, Vec<String>) {
+    let cpu_id = smp::current_cpu_id();
+    let scheduler = SCHEDULER.lock();
+    let task = &scheduler.tasks[scheduler.current_index(cpu_id)];
+    (task.name.clone(), task.argv.clone())
+}
+
+pub fn set_process_metadata(name: String, argv: Vec<String>) {
+    let cpu_id = smp::current_cpu_id();
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.current_index(cpu_id);
+    scheduler.tasks[index].name = name;
+    scheduler.tasks[index].argv = argv;
+}
+
+pub fn task_snapshot() -> Vec<TaskSnapshot> {
+    let scheduler = SCHEDULER.lock();
+    scheduler
+        .tasks
+        .iter()
+        .filter(|task| task.aspace.is_some() && task.state != State::Dead)
+        .map(|task| TaskSnapshot {
+            id: task.id,
+            parent: task.parent,
+            pgid: task.pgid,
+            state: match task.state {
+                State::Running(_) => "R",
+                State::Ready => "R",
+                State::Sleeping(_) | State::Blocked => "S",
+                State::Stopped => "T",
+                State::Zombie(_) => "Z",
+                State::Dead => "X",
+            },
+            name: task.name.clone(),
+            argv: task.argv.clone(),
+            start_ticks: task.start_ticks,
+            brk_start: task.memory.brk_start,
+            brk: task.memory.brk,
+            vmas: task.memory.vmas.clone(),
+            image_maps: task.memory.image_maps.clone(),
+            fd_count: task.fds.len(),
+        })
+        .collect()
 }
 
 /// `switch_context` dönüşünde, o bağlam değişimini yapan CPU'da çağrılır: bu CPU'nun

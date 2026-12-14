@@ -279,6 +279,10 @@ impl Handle for PtySlave {
 pub struct DevFs;
 
 impl Filesystem for DevFs {
+    fn fs_type(&self) -> &'static str {
+        "devtmpfs"
+    }
+
     fn root(&self) -> InodeId {
         ROOT
     }

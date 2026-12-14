@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 use crate::boot;
 use crate::pmm;
 use crate::vmm::{self, AddressSpace};
@@ -44,6 +46,14 @@ pub struct Loaded {
     /// Program başlıklarının bellekteki adresi (`AT_PHDR`); bellekte yoksa 0.
     pub phdr: u64,
     pub phnum: u64,
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Segment {
+    pub start: u64,
+    pub end: u64,
+    pub flags: u32,
 }
 
 /// ET_EXEC bir x86_64 ELF'i `aspace` içine yükler. Hata durumunda `aspace` kısmen dolu kalabilir;
@@ -68,6 +78,7 @@ pub fn load(aspace: &AddressSpace, image: &[u8]) -> Result<Loaded, ElfError> {
 
     let mut image_end = 0;
     let mut phdr = 0;
+    let mut segments = Vec::new();
     for index in 0..phnum {
         let header = phoff + index * phentsize;
         if u32_at(image, header)? != PT_LOAD {
@@ -80,6 +91,11 @@ pub fn load(aspace: &AddressSpace, image: &[u8]) -> Result<Loaded, ElfError> {
         let memsz = u64_at(image, header + 40)?;
         load_segment(aspace, image, flags, offset, vaddr, filesz, memsz)?;
         image_end = image_end.max(vaddr + memsz);
+        segments.push(Segment {
+            start: vaddr & !(pmm::FRAME_SIZE - 1),
+            end: (vaddr + memsz + pmm::FRAME_SIZE - 1) & !(pmm::FRAME_SIZE - 1),
+            flags,
+        });
         if phdr == 0 && phoff >= offset && phoff + phnum * phentsize <= offset + filesz {
             phdr = vaddr + (phoff - offset) as u64;
         }
@@ -89,6 +105,7 @@ pub fn load(aspace: &AddressSpace, image: &[u8]) -> Result<Loaded, ElfError> {
         image_end: (image_end + pmm::FRAME_SIZE - 1) & !(pmm::FRAME_SIZE - 1),
         phdr,
         phnum: phnum as u64,
+        segments,
     })
 }
 

@@ -25,6 +25,8 @@ pub enum Kind {
     Char,
     /// Boru (yalnızca `fstat` sonucunda görünür).
     Fifo,
+    /// Sembolik bağ.
+    Symlink,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +43,9 @@ pub struct Stat {
 /// Her dosya sistemi türünün uygulaması gereken arayüz. İşlemler `i-node` numaralarıyla yapılır;
 /// yol çözümleme ve bağlama noktaları bu katmanın dışında (`resolve`) yürür.
 pub trait Filesystem: Send + Sync {
+    fn fs_type(&self) -> &'static str {
+        "unknown"
+    }
     /// Bekleyen (önbellekteki) yazmaları kalıcı depolamaya iter. Yazma önbelleği olmayan dosya sistemlerinde yapacak bir şey yoktur.
     fn sync(&self) -> Result<(), Errno> {
         Ok(())
@@ -54,6 +59,9 @@ pub trait Filesystem: Send + Sync {
     fn stat(&self, inode: InodeId) -> Result<Stat, Errno>;
     fn read(&self, inode: InodeId, offset: u64, buffer: &mut [u8]) -> Result<usize, Errno>;
     fn readdir(&self, dir: InodeId, index: usize) -> Result<Option<String>, Errno>;
+    fn readlink(&self, _inode: InodeId) -> Result<String, Errno> {
+        Err(EINVAL)
+    }
 
     fn write(&self, _inode: InodeId, _offset: u64, _buffer: &[u8]) -> Result<usize, Errno> {
         Err(EROFS)
@@ -89,6 +97,8 @@ pub trait Filesystem: Send + Sync {
 
 struct Mount {
     components: Vec<String>,
+    path: String,
+    fs_type: &'static str,
     fs: Arc<dyn Filesystem>,
 }
 
@@ -137,9 +147,24 @@ pub fn start_flusher() {
 
 pub fn mount(path: &str, fs: Arc<dyn Filesystem>) {
     let components = normalize(path).expect("gecersiz baglama yolu");
+    let path = if components.is_empty() {
+        String::from("/")
+    } else {
+        let mut canonical = String::new();
+        for component in &components {
+            canonical.push('/');
+            canonical.push_str(component);
+        }
+        canonical
+    };
+    let fs_type = fs.fs_type();
     let mut mounts = MOUNTS.lock();
     mounts.retain(|mount| mount.components != components);
-    mounts.push(Mount { components, fs });
+    mounts.push(Mount { components, path, fs_type, fs });
+}
+
+pub fn mount_list() -> Vec<(String, &'static str)> {
+    MOUNTS.lock().iter().map(|mount| (mount.path.clone(), mount.fs_type)).collect()
 }
 
 /// "." ve ".." bileşenlerini ve çift eğik çizgileri sözcüksel olarak temizler.
@@ -214,8 +239,31 @@ impl Resolved {
 }
 
 pub fn resolve(path: &str) -> Result<Resolved, Errno> {
-    let components = normalize(path)?;
+    let mut components = normalize(path)?;
+    follow_proc_self(&mut components);
     walk(&components)
+}
+
+fn follow_proc_self(components: &mut Vec<String>) {
+    if components.len() >= 2 && components[0] == "proc" && components[1] == "self" {
+        components[1] = crate::scheduler::current_id().to_string();
+    }
+}
+
+pub fn readlink(path: &str) -> Result<String, Errno> {
+    let components = normalize(path)?;
+    let (parent, name) = {
+        let mut parent_components = components.clone();
+        let name = parent_components.pop().ok_or(EINVAL)?;
+        (walk(&parent_components)?, name)
+    };
+    let inode = parent.fs.lookup(parent.inode, &name)?;
+    parent.fs.readlink(inode)
+}
+
+pub fn lstat(path: &str) -> Result<Stat, Errno> {
+    let components = normalize(path)?;
+    walk(&components)?.stat()
 }
 
 fn walk(components: &[String]) -> Result<Resolved, Errno> {

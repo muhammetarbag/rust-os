@@ -12,7 +12,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.environ.get("LOG_DIR", "/tmp/rustos-tests")
 ALL = [
-    "shell_test", "script_test", "tcc_test", "disk_test", "signal_test", "jobs_test", "net_test", "tcp_test", "loopback_test", "poll_test", "dhcp_test", "dhcp_renew_test",
+    "shell_test", "script_test", "tcc_test", "disk_test", "signal_test", "jobs_test", "net_test", "tcp_test", "loopback_test", "poll_test", "ipc_proc_test", "dhcp_test", "dhcp_renew_test",
     "sigh_test", "jobctl_test", "tools_test", "cache_test", "stack_test", "mmap_test", "kstack_test", "irq_test", "smp_test", "tty_test", "busybox_test", "diskirq_test", "writeback_test",
 ]
 

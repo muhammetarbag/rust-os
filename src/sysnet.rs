@@ -1,18 +1,24 @@
 //! Ağ sistem çağrıları: Linux numaralı `socket`/`bind`/`sendto`/`recvfrom` (yalnızca IPv4 UDP) ve bu OS'a
 //! özgü `ping` ile `netinfo`.
 
+use alloc::string::String;
 use alloc::sync::Arc;
 
+use crate::files::Handle;
 use crate::net::{self, UdpSocket};
 use crate::tcp::TcpSocket;
-use crate::syscall::{EAFNOSUPPORT, EBADF, EFAULT, EINVAL, ENODEV, ESOCKTNOSUPPORT};
-use crate::{process, scheduler};
+use crate::syscall::{EAFNOSUPPORT, EBADF, EFAULT, EINVAL, ENAMETOOLONG, ENODEV, ESOCKTNOSUPPORT};
+use crate::{process, scheduler, unix_sock::UnixSocket};
 
+const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
 const SOCKADDR_LENGTH: usize = 16;
+const SOCKADDR_UN_LENGTH: usize = 110;
 const MAX_SEND: u64 = 1472;
+const MAX_UNIX_SEND: u64 = 1024 * 1024;
+const SOCK_NONBLOCK: u64 = 0o4000;
 
 fn result(value: Result<i64, i64>) -> i64 {
     value.unwrap_or_else(|error| error)
@@ -32,49 +38,198 @@ fn read_sockaddr(pointer: u64, length: u64) -> Result<([u8; 4], u16), i64> {
 
 pub fn sys_socket(domain: u64, kind: u64) -> i64 {
     result((|| {
-        if domain != AF_INET {
+        let socket: Arc<dyn Handle> = match (domain, kind & 0xF) {
+            (AF_UNIX, SOCK_STREAM) => UnixSocket::new(true),
+            (AF_UNIX, SOCK_DGRAM) => UnixSocket::new(false),
+            (AF_INET, SOCK_DGRAM) => Arc::new(UdpSocket::new()),
+            (AF_INET, SOCK_STREAM) => Arc::new(TcpSocket::new()),
+            (AF_UNIX | AF_INET, _) => return Err(ESOCKTNOSUPPORT),
+            _ => return Err(EAFNOSUPPORT),
+        };
+        socket.set_status_flags(2 | if kind & SOCK_NONBLOCK != 0 { crate::files::O_NONBLOCK } else { 0 })?;
+        scheduler::fd_insert(socket).map(|fd| fd as i64)
+    })())
+}
+
+pub fn sys_socketpair(domain: u64, kind: u64, protocol: u64, pair: u64) -> i64 {
+    result((|| {
+        if domain != AF_UNIX {
             return Err(EAFNOSUPPORT);
         }
-        match kind & 0xF {
-            SOCK_DGRAM => scheduler::fd_insert(Arc::new(UdpSocket::new())).map(|fd| fd as i64),
-            SOCK_STREAM => scheduler::fd_insert(Arc::new(TcpSocket::new())).map(|fd| fd as i64),
-            _ => Err(ESOCKTNOSUPPORT),
+        if kind & 0xF != SOCK_STREAM || protocol != 0 {
+            return Err(ESOCKTNOSUPPORT);
         }
+        let (left, right) = UnixSocket::pair();
+        let flags = 2 | if kind & SOCK_NONBLOCK != 0 { crate::files::O_NONBLOCK } else { 0 };
+        left.set_status_flags(flags)?;
+        right.set_status_flags(flags)?;
+        let left_fd = scheduler::fd_insert(left)?;
+        let right_fd = match scheduler::fd_insert(right) {
+            Ok(fd) => fd,
+            Err(error) => {
+                drop(scheduler::fd_close(left_fd));
+                return Err(error);
+            }
+        };
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&(left_fd as u32).to_le_bytes());
+        bytes[4..].copy_from_slice(&(right_fd as u32).to_le_bytes());
+        if process::copy_to_user(pair, &bytes).is_none() {
+            drop(scheduler::fd_close(left_fd));
+            drop(scheduler::fd_close(right_fd));
+            return Err(EFAULT);
+        }
+        Ok(0)
     })())
+}
+
+fn sockaddr_family(pointer: u64, length: u64) -> Result<u16, i64> {
+    if length < 2 {
+        return Err(EINVAL);
+    }
+    let bytes = process::copy_from_user(pointer, 2).ok_or(EFAULT)?;
+    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn read_unix_path(pointer: u64, length: u64) -> Result<String, i64> {
+    if length < 3 {
+        return Err(EINVAL);
+    }
+    let length = (length as usize).min(SOCKADDR_UN_LENGTH);
+    let bytes = process::copy_from_user(pointer, length as u64).ok_or(EFAULT)?;
+    if u16::from_le_bytes([bytes[0], bytes[1]]) as u64 != AF_UNIX {
+        return Err(EAFNOSUPPORT);
+    }
+    let path = &bytes[2..];
+    let end = path.iter().position(|byte| *byte == 0).unwrap_or(path.len());
+    if end == 0 || end > 107 {
+        return Err(EINVAL);
+    }
+    let path = String::from_utf8(path[..end].to_vec()).map_err(|_| EINVAL)?;
+    let path = scheduler::absolute_path(&path);
+    if path.len() > 107 {
+        return Err(ENAMETOOLONG);
+    }
+    Ok(path)
+}
+
+fn write_unix_sockaddr(address: u64, address_length_pointer: u64, path: Option<&str>) -> Result<(), i64> {
+    if address == 0 || path.is_none() {
+        return Ok(());
+    }
+    let path = path.unwrap_or_default();
+    let length = (2 + path.len() + 1).min(SOCKADDR_UN_LENGTH);
+    let mut sockaddr = [0u8; SOCKADDR_UN_LENGTH];
+    sockaddr[..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+    sockaddr[2..2 + path.len()].copy_from_slice(path.as_bytes());
+    process::copy_to_user(address, &sockaddr[..length]).ok_or(EFAULT)?;
+    if address_length_pointer != 0 {
+        process::copy_to_user(address_length_pointer, &(length as u32).to_le_bytes()).ok_or(EFAULT)?;
+    }
+    Ok(())
 }
 
 pub fn sys_bind(fd: u64, address: u64, length: u64) -> i64 {
     result((|| {
         let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
-        let (_, port) = read_sockaddr(address, length)?;
-        handle.bind(port)?;
-        Ok(0)
+        match sockaddr_family(address, length)? as u64 {
+            AF_UNIX => handle.unix_bind(&read_unix_path(address, length)?).map(|()| 0),
+            AF_INET => {
+                let (_, port) = read_sockaddr(address, length)?;
+                handle.bind(port).map(|()| 0)
+            }
+            _ => Err(EAFNOSUPPORT),
+        }
     })())
 }
 
 pub fn sys_sendto(fd: u64, buffer: u64, length: u64, address: u64, address_length: u64) -> i64 {
     result((|| {
         let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
-        if length > MAX_SEND {
+        let is_unix = handle.is_unix_socket();
+        if length > if is_unix { MAX_UNIX_SEND } else { MAX_SEND } {
             return Err(crate::syscall::EMSGSIZE);
         }
         let data = process::copy_from_user(buffer, length).ok_or(EFAULT)?;
         if address == 0 {
-            return handle.write(&data).map(|count| count as i64); // bağlı soket (send)
+            return handle.write(&data).map(|count| count as i64);
         }
-        let (ip, port) = read_sockaddr(address, address_length)?;
-        handle.send_to(ip, port, &data).map(|count| count as i64)
+        match sockaddr_family(address, address_length)? as u64 {
+            AF_UNIX => handle.unix_send_to(&read_unix_path(address, address_length)?, &data).map(|count| count as i64),
+            AF_INET => {
+                let (ip, port) = read_sockaddr(address, address_length)?;
+                handle.send_to(ip, port, &data).map(|count| count as i64)
+            }
+            _ => Err(EAFNOSUPPORT),
+        }
     })())
 }
 
 pub fn sys_recvfrom(fd: u64, buffer: u64, length: u64, address: u64, address_length_pointer: u64) -> i64 {
     result((|| {
         let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
-        let mut data = alloc::vec![0u8; length.min(2048) as usize];
-        let (count, ip, port) = handle.recv_from(&mut data)?;
+        let capacity = if handle.is_unix_socket() { 65_507 } else { 2048 };
+        let mut data = alloc::vec![0u8; length.min(capacity) as usize];
+        let (count, source) = match handle.unix_recv_from(&mut data) {
+            Ok((count, source)) => {
+                write_unix_sockaddr(address, address_length_pointer, source.as_deref())?;
+                (count, None)
+            }
+            Err(error) if error == crate::syscall::ENOTSOCK => {
+                let (count, ip, port) = handle.recv_from(&mut data)?;
+                (count, Some((ip, port)))
+            }
+            Err(error) => return Err(error),
+        };
         process::copy_to_user(buffer, &data[..count]).ok_or(EFAULT)?;
-        write_sockaddr(address, address_length_pointer, ip, port)?;
+        if let Some((ip, port)) = source {
+            write_sockaddr(address, address_length_pointer, ip, port)?;
+        }
         Ok(count as i64)
+    })())
+}
+
+pub fn sys_connect(fd: u64, address: u64, length: u64) -> i64 {
+    result((|| {
+        let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+        match sockaddr_family(address, length)? as u64 {
+            AF_UNIX => handle.unix_connect(&read_unix_path(address, length)?).map(|()| 0),
+            AF_INET => {
+                let (ip, port) = read_sockaddr(address, length)?;
+                handle.connect(ip, port).map(|()| 0)
+            }
+            _ => Err(EAFNOSUPPORT),
+        }
+    })())
+}
+
+pub fn sys_listen(fd: u64, backlog: u64) -> i64 {
+    result((|| {
+        let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+        if handle.is_unix_socket() {
+            handle.unix_listen((backlog as i64).max(1) as usize)?;
+        } else {
+            handle.listen((backlog as i64).max(1) as usize)?;
+        }
+        Ok(0)
+    })())
+}
+
+pub fn sys_accept(fd: u64, address: u64, address_length_pointer: u64) -> i64 {
+    result((|| {
+        let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+        let connection = if handle.is_unix_socket() {
+            handle.unix_accept()?
+        } else {
+            let (connection, ip, port) = handle.accept()?;
+            let new_fd = scheduler::fd_insert(connection)?;
+            if let Err(error) = write_sockaddr(address, address_length_pointer, ip, port) {
+                drop(scheduler::fd_close(new_fd));
+                return Err(error);
+            }
+            return Ok(new_fd as i64);
+        };
+        scheduler::fd_insert(connection).map(|new_fd| new_fd as i64)
     })())
 }
 
@@ -92,36 +247,6 @@ fn write_sockaddr(address: u64, address_length_pointer: u64, ip: [u8; 4], port: 
         process::copy_to_user(address_length_pointer, &(SOCKADDR_LENGTH as u32).to_le_bytes()).ok_or(EFAULT)?;
     }
     Ok(())
-}
-
-pub fn sys_connect(fd: u64, address: u64, length: u64) -> i64 {
-    result((|| {
-        let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
-        let (ip, port) = read_sockaddr(address, length)?;
-        handle.connect(ip, port)?;
-        Ok(0)
-    })())
-}
-
-pub fn sys_listen(fd: u64, backlog: u64) -> i64 {
-    result((|| {
-        let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
-        handle.listen((backlog as i64).max(1) as usize)?;
-        Ok(0)
-    })())
-}
-
-pub fn sys_accept(fd: u64, address: u64, address_length_pointer: u64) -> i64 {
-    result((|| {
-        let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
-        let (connection, ip, port) = handle.accept()?;
-        let new_fd = scheduler::fd_insert(connection)?;
-        if let Err(error) = write_sockaddr(address, address_length_pointer, ip, port) {
-            drop(scheduler::fd_close(new_fd));
-            return Err(error);
-        }
-        Ok(new_fd as i64)
-    })())
 }
 
 pub fn sys_shutdown(fd: u64, how: u64) -> i64 {

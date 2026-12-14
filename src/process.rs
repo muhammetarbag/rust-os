@@ -201,6 +201,7 @@ struct Image {
     stack_pointer: u64,
     /// İmajın sonu; `brk` yığını buradan başlar.
     brk_start: u64,
+    segments: Vec<elf::Segment>,
 }
 
 /// `path`'teki programdan yeni bir adres alanı kurar. Dosya `#!yorumlayıcı [seçenek]` ile başlıyorsa yorumlayıcı
@@ -234,14 +235,15 @@ fn build_image_nested(path: &str, args: &[&str], depth: usize) -> Result<Image, 
         })?;
         map_user_stack(&aspace)?;
         let stack_pointer = setup_stack(&aspace, args, &loaded)?;
-        Ok((loaded.entry, stack_pointer, loaded.image_end))
+        Ok((loaded.entry, stack_pointer, loaded.image_end, loaded.segments))
     })();
     match result {
-        Ok((entry, stack_pointer, brk_start)) => Ok(Image {
+        Ok((entry, stack_pointer, brk_start, segments)) => Ok(Image {
             aspace,
             entry,
             stack_pointer,
             brk_start,
+            segments,
         }),
         Err(error) => {
             aspace.destroy();
@@ -255,14 +257,18 @@ fn build_image_nested(path: &str, args: &[&str], depth: usize) -> Result<Image, 
 pub fn spawn(path: &str, args: &[&str]) -> Result<u64, SpawnError> {
     let image = build_image(path, args)?;
     let frame = SyscallFrame::user_start(image.entry, image.stack_pointer);
+    let name = args.first().copied().unwrap_or(path).into();
+    let argv = args.iter().map(|arg| (*arg).into()).collect();
     Ok(scheduler::spawn_user(
         image.aspace,
         Some(scheduler::current_id()),
         frame,
         FdTable::with_console(),
         scheduler::current_cwd(),
-        UserMemory::new(image.brk_start),
+        UserMemory::with_image_maps(image.brk_start, image.segments),
         0,
+        name,
+        argv,
     ))
 }
 
@@ -374,6 +380,7 @@ pub fn fork(frame: &SyscallFrame) -> i64 {
     };
     let mut child_frame = *frame;
     child_frame.rax = 0;
+    let (name, argv) = scheduler::current_process_metadata();
     scheduler::spawn_user(
         child_aspace,
         Some(scheduler::current_id()),
@@ -382,6 +389,8 @@ pub fn fork(frame: &SyscallFrame) -> i64 {
         scheduler::current_cwd(),
         scheduler::current_memory(),
         scheduler::current_pgid(),
+        name,
+        argv,
     ) as i64
 }
 
@@ -416,7 +425,11 @@ pub fn exec(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64) -> i64 {
     if let Some(old) = scheduler::replace_aspace(image.aspace) {
         old.destroy();
     }
-    scheduler::set_memory(UserMemory::new(image.brk_start));
+    scheduler::set_process_metadata(
+        args.first().cloned().unwrap_or_else(|| path.clone()),
+        args,
+    );
+    scheduler::set_memory(UserMemory::with_image_maps(image.brk_start, image.segments));
     scheduler::reset_signals_on_exec();
     syscall::write_fs_base(0);
     *frame = SyscallFrame::user_start(image.entry, image.stack_pointer);

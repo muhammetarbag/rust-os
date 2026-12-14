@@ -18,6 +18,7 @@ const S_IFREG: u32 = 0o100_000;
 const S_IFDIR: u32 = 0o040_000;
 const S_IFCHR: u32 = 0o020_000;
 const S_IFIFO: u32 = 0o010_000;
+const S_IFLNK: u32 = 0o120_000;
 
 /// Linux x86_64 `struct stat` (144 bayt). Yalnızca mod, bağ sayısı, boyut ve blok bilgisi anlamlıdır;
 /// sahiplik ve zaman damgaları sıfır.
@@ -27,6 +28,7 @@ fn encode_stat(stat: vfs::Stat) -> [u8; 144] {
         Kind::Dir => S_IFDIR | 0o755,
         Kind::Char => S_IFCHR | 0o620,
         Kind::Fifo => S_IFIFO | 0o600,
+        Kind::Symlink => S_IFLNK | 0o777,
     };
     let mut bytes = [0u8; 144];
     bytes[0..8].copy_from_slice(&stat.dev.to_le_bytes()); // st_dev
@@ -188,6 +190,26 @@ pub fn sys_stat(path_ptr: u64, stat_ptr: u64) -> i64 {
         let stat = vfs::stat(&path)?;
         process::copy_to_user(stat_ptr, &encode_stat(stat)).ok_or(EFAULT)?;
         Ok(0)
+    })())
+}
+
+pub fn sys_lstat(path_ptr: u64, stat_ptr: u64) -> i64 {
+    result((|| {
+        let path = user_path(path_ptr)?;
+        let stat = vfs::lstat(&path)?;
+        process::copy_to_user(stat_ptr, &encode_stat(stat)).ok_or(EFAULT)?;
+        Ok(0)
+    })())
+}
+
+pub fn sys_readlink(path_ptr: u64, buffer: u64, size: u64) -> i64 {
+    result((|| {
+        let path = user_path(path_ptr)?;
+        let target = vfs::readlink(&path)?;
+        let bytes = target.as_bytes();
+        let count = bytes.len().min(size as usize);
+        process::copy_to_user(buffer, &bytes[..count]).ok_or(EFAULT)?;
+        Ok(count as i64)
     })())
 }
 

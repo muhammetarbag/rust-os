@@ -41,7 +41,7 @@ Bu dosya `rust-os`'u tek Büyük Çekirdek Kilitli (BKL) ve tek iş parçacıkl�
 - `src/devfs.rs` ve yeni `src/pty.rs`: `/dev/tty`, `/dev/ptmx` ve `/dev/pts/N` (master/slave PTY çifti, `TIOCGPTN`, `TIOCSPTLCK`) ve `poll`/`select` entegrasyonu.
 - **Bitti ölçütü:** `tests/tty_test.py` ham kipte tek bayt okumayı, `busybox vi` ile dosya açıp yazıp `:wq` ile kaydetmeyi, PTY üzerinden çocuk süreç G/Ç ve `SIGWINCH` aktarımını ve `fbcon` kaçış dizilerini doğrular.
 
-## I3. `/proc` dosya sistemi, `AF_UNIX` soketleri ve `epoll` (not: `m34`, test: `tests/ipc_proc_test.py`)
+## I3. `/proc` dosya sistemi, `AF_UNIX` soketleri ve `epoll` <- BİTTİ (2026-12-14; `docs/notes/m34-proc-ipc-epoll.md`, `tests/ipc_proc_test.py`)
 
 - Yeni `src/procfs.rs` (`/proc` bağlama noktası): `/proc/meminfo`, `/proc/uptime`, `/proc/cpuinfo`, `/proc/mounts`, `/proc/self` sembolik bağı ve süreç başına `/proc/<pid>/status`, `stat`, `cmdline`, `maps`.
 - Yeni `src/unix_sock.rs` ve `src/sysnet.rs`: `AF_UNIX` (`SOCK_STREAM` ve `SOCK_DGRAM`), `socketpair`, dosya yoluyla `bind`/`listen`/`accept`/`connect` ve `poll` entegrasyonu.
@@ -80,3 +80,4 @@ Bu dosya `rust-os`'u tek Büyük Çekirdek Kilitli (BKL) ve tek iş parçacıkl�
 | I0 | 2026-12-14 | (git log, `roadmap-4-i0`) | `third_party/` taşıma, 3 worktree temizliği, Rust `1.100.1` + `x86_64-unknown-none`, 23/23 yeşil, SMP 1/2/4 taban ölçümü, 8/8 `race-probe` temiz |
 | I1 | 2026-12-14 | (git log, `roadmap-4-i1`) | Sıralı VMA tablosu, COW uyumlu `mprotect` + `PROT_NONE`, dosya destekli `MAP_PRIVATE` demand paging, NMI TLB shootdown + `ONLINE_MASK`; 24/24 test (`smp_test` 105 -> 7 sn), 2/2 SMP 4 `race-probe` temiz |
 | I2 | 2026-12-14 | (git log, `roadmap-4-i2`) | 36 bayt `Termios` ABI, canonical/raw kip + `VMIN`/`VTIME`, `O_NONBLOCK`, 16 renk ANSI/VT100 + imleçli `fbcon`, `/dev/ptmx` + `/dev/pts/N` + `/dev/tty` PTY, BusyBox `vi`/`stty`; 25/25 test, 2/2 SMP 4 `race-probe` temiz |
+| I3 | 2026-12-14 | (commit yapılmadı; `roadmap-4-i3` çalışma ağacı) | `/proc` süreç ve sistem bilgileri, BusyBox `ps`, AF_UNIX stream/datagram/socketpair, epoll LT/ET/ONESHOT; 26/26 test, I3 kabul testi ve negatif EPOLLET deneyi doğrulandı, 2/2 SMP 4 `race-probe` temiz |

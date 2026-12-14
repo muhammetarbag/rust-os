@@ -52,6 +52,7 @@ const SYS_SHUTDOWN: u64 = 48;
 const SYS_BIND: u64 = 49;
 const SYS_LISTEN: u64 = 50;
 const SYS_SETSOCKOPT: u64 = 54;
+const SYS_SOCKETPAIR: u64 = 53;
 const SYS_ACCEPT4: u64 = 288;
 const SYS_FSYNC: u64 = 74;
 const SYS_FDATASYNC: u64 = 75;
@@ -106,6 +107,12 @@ const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETTID: u64 = 186;
 const SYS_TIME: u64 = 201;
 const SYS_GETDENTS64: u64 = 217;
+const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_EPOLL_CTL: u64 = 233;
+const SYS_EPOLL_PWAIT: u64 = 281;
+const SYS_EPOLL_CREATE1: u64 = 291;
+const SYS_EPOLL_CREATE: u64 = 213;
+const SYS_READLINKAT: u64 = 267;
 const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EXIT_GROUP: u64 = 231;
@@ -142,6 +149,7 @@ const FIONREAD: u64 = 0x541b;
 const TIOCGPTN: u64 = 0x8004_5430;
 const TIOCSPTLCK: u64 = 0x4004_5431;
 const AT_EMPTY_PATH: u64 = 0x1000;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const F_DUPFD: u64 = 0;
 const F_GETFD: u64 = 1;
 const F_SETFD: u64 = 2;
@@ -665,6 +673,11 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_PPOLL => result(crate::poll::sys_ppoll(a, b, c, d)),
         SYS_SELECT => result(crate::poll::sys_select(a, b, c, d, e)),
         SYS_PSELECT6 => result(crate::poll::sys_pselect6(a, b, c, d, e)),
+        SYS_EPOLL_CREATE => result(crate::poll::sys_epoll_create(a)),
+        SYS_EPOLL_CREATE1 => result(crate::poll::sys_epoll_create1(a)),
+        SYS_EPOLL_CTL => result(crate::poll::sys_epoll_ctl(a, b, c, d)),
+        SYS_EPOLL_WAIT => result(crate::poll::sys_epoll_wait(a, b, c, d)),
+        SYS_EPOLL_PWAIT => result(crate::poll::sys_epoll_pwait(a, b, c, d, e, f)),
         SYS_PAUSE => crate::signal::sys_pause(),
         SYS_RT_SIGSUSPEND => crate::signal::sys_rt_sigsuspend(a, b),
         SYS_ALARM => crate::signal::sys_alarm(a),
@@ -678,6 +691,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_GETPGID => result(scheduler::pgid(a).map(|pgid| pgid as i64)),
         SYS_MEMINFO => pmm::free_frames() as i64,
         SYS_SOCKET => sysnet::sys_socket(a, b),
+        SYS_SOCKETPAIR => sysnet::sys_socketpair(a, b, c, d),
         SYS_SENDTO => sysnet::sys_sendto(a, b, c, e, f),
         SYS_RECVFROM => sysnet::sys_recvfrom(a, b, c, e, f),
         SYS_BIND => sysnet::sys_bind(a, b, c),
@@ -751,7 +765,8 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_DUP => result(sys_dup(a)),
         SYS_DUP3 => sysfile::sys_dup2(a, b),
         SYS_ACCESS => result(sys_access(a)),
-        SYS_READLINK => EINVAL,
+        SYS_READLINK => sysfile::sys_readlink(a, b, c),
+        SYS_READLINKAT => sysfile::sys_readlink(b, c, d),
         SYS_GETRANDOM => result(sys_getrandom(a, b)),
         SYS_GETDENTS64 => result(sys_getdents64(a, b, c)),
         SYS_OPENAT => sysfile::sys_open(b, c),
@@ -761,14 +776,18 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_FTRUNCATE => sysfile::sys_ftruncate(a, b),
         SYS_FSYNC | SYS_FDATASYNC => sysfile::sys_fsync(a),
         SYS_UTIMENSAT => sysfile::sys_utimensat(a, b, c, d),
-        SYS_LSTAT => sysfile::sys_stat(a, b),
+        SYS_LSTAT => sysfile::sys_lstat(a, b),
         SYS_NEWFSTATAT => {
             if d & AT_EMPTY_PATH != 0
                 && process::copy_cstr_from_user(b).is_some_and(|path| path.is_empty())
             {
                 return sysfile::sys_fstat(a, c);
             }
-            sysfile::sys_stat(b, c)
+            if d & AT_SYMLINK_NOFOLLOW != 0 {
+                sysfile::sys_lstat(b, c)
+            } else {
+                sysfile::sys_stat(b, c)
+            }
         }
         // musl `fork()` = clone(SIGCHLD); yalnızca çıkış sinyali içeren (bellek paylaşmayan) klonlar desteklenir.
         SYS_CLONE if a & !SIGCHLD_ONLY_MASK == 0 => process::fork(frame),

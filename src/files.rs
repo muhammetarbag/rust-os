@@ -67,6 +67,9 @@ pub trait Handle: Send + Sync {
     fn poll_mask(&self) -> u32 {
         crate::poll::POLLIN | crate::poll::POLLOUT
     }
+    fn poll_generation(&self) -> u64 {
+        0
+    }
 
     // Soket işlemleri: yalnızca ağ soketleri uygular, diğer nesneler `ENOTSOCK` döndürür.
     fn bind(&self, _port: u16) -> Result<(), Errno> {
@@ -97,6 +100,30 @@ pub trait Handle: Send + Sync {
     /// 0: okuma, 1: yazma, 2: ikisi
     fn shutdown(&self, _how: u32) -> Result<(), Errno> {
         Err(ENOTSOCK)
+    }
+    fn unix_bind(&self, _path: &str) -> Result<(), Errno> {
+        Err(ENOTSOCK)
+    }
+    fn unix_connect(&self, _path: &str) -> Result<(), Errno> {
+        Err(ENOTSOCK)
+    }
+    fn unix_listen(&self, _backlog: usize) -> Result<(), Errno> {
+        Err(ENOTSOCK)
+    }
+    fn unix_accept(&self) -> Result<Arc<dyn Handle>, Errno> {
+        Err(ENOTSOCK)
+    }
+    fn unix_send_to(&self, _path: &str, _data: &[u8]) -> Result<usize, Errno> {
+        Err(ENOTSOCK)
+    }
+    fn unix_recv_from(&self, _buffer: &mut [u8]) -> Result<(usize, Option<String>), Errno> {
+        Err(ENOTSOCK)
+    }
+    fn is_unix_socket(&self) -> bool {
+        false
+    }
+    fn as_epoll(&self) -> Option<&crate::poll::Epoll> {
+        None
     }
 }
 
@@ -134,6 +161,10 @@ impl FdTable {
 
     pub fn get(&self, fd: usize) -> Option<Arc<dyn Handle>> {
         self.slots.get(fd).and_then(Clone::clone)
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
     }
 
     /// Kapatılan nesneyi döndürür; son referans düşerken kilit tutulmasın diye çağıran bırakır.

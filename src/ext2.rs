@@ -1120,6 +1120,10 @@ impl State {
 }
 
 impl Filesystem for Ext2 {
+    fn fs_type(&self) -> &'static str {
+        "ext2"
+    }
+
     fn root(&self) -> InodeId {
         ROOT_INODE as InodeId
     }
