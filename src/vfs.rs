@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use crate::blockdev;
 use crate::devfs::DevFs;
 use crate::ext2::Ext2;
+use crate::files::Handle;
 use crate::println;
 use crate::ramfs::RamFs;
 use crate::sync::SpinLock;
@@ -45,6 +46,10 @@ pub trait Filesystem: Send + Sync {
         Ok(())
     }
     fn root(&self) -> InodeId;
+    /// Özel aygıtlar ve dinamik tanıtıcılar için açılış başına Handle üretir.
+    fn open_handle(&self, _inode: InodeId, _flags: u64) -> Result<Option<Arc<dyn Handle>>, Errno> {
+        Ok(None)
+    }
     fn lookup(&self, dir: InodeId, name: &str) -> Result<InodeId, Errno>;
     fn stat(&self, inode: InodeId) -> Result<Stat, Errno>;
     fn read(&self, inode: InodeId, offset: u64, buffer: &mut [u8]) -> Result<usize, Errno>;
@@ -71,7 +76,13 @@ pub trait Filesystem: Send + Sync {
         Err(EROFS)
     }
     /// Aynı dosya sistemi içinde yeniden adlandırma/taşıma; hedef varsa (uyumlu türdeyse) değiştirilir.
-    fn rename(&self, _old_dir: InodeId, _old_name: &str, _new_dir: InodeId, _new_name: &str) -> Result<(), Errno> {
+    fn rename(
+        &self,
+        _old_dir: InodeId,
+        _old_name: &str,
+        _new_dir: InodeId,
+        _new_name: &str,
+    ) -> Result<(), Errno> {
         Err(EROFS)
     }
 }
@@ -99,7 +110,8 @@ pub fn init() {
 
 /// Bağlı tüm dosya sistemlerini `sync` eder (`sync` sistem çağrısı, kapanış, arka plan boşaltıcısı). İlk hatayı döndürür.
 pub fn sync_all() -> Result<(), Errno> {
-    let filesystems: Vec<Arc<dyn Filesystem>> = MOUNTS.lock().iter().map(|mount| mount.fs.clone()).collect();
+    let filesystems: Vec<Arc<dyn Filesystem>> =
+        MOUNTS.lock().iter().map(|mount| mount.fs.clone()).collect();
     let mut result = Ok(());
     for fs in filesystems {
         if let Err(error) = fs.sync() {
@@ -174,7 +186,10 @@ fn find_mount(components: &[String]) -> (Arc<dyn Filesystem>, usize) {
     let mut best: Option<(&Mount, usize)> = None;
     for mount in mounts.iter() {
         let length = mount.components.len();
-        if length <= components.len() && components[..length] == mount.components[..] && best.is_none_or(|(_, best_length)| length >= best_length) {
+        if length <= components.len()
+            && components[..length] == mount.components[..]
+            && best.is_none_or(|(_, best_length)| length >= best_length)
+        {
             best = Some((mount, length));
         }
     }
@@ -239,7 +254,10 @@ pub fn open(path: &str, options: &OpenOptions) -> Result<Resolved, Errno> {
         Err(ENOENT) if options.create => {
             let (parent, name) = resolve_parent(path)?;
             let inode = parent.fs.create(parent.inode, &name, Kind::File)?;
-            return Ok(Resolved { fs: parent.fs, inode });
+            return Ok(Resolved {
+                fs: parent.fs,
+                inode,
+            });
         }
         Err(error) => return Err(error),
     };
@@ -278,7 +296,9 @@ pub fn rename(old: &str, new: &str) -> Result<(), Errno> {
     if !Arc::ptr_eq(&existing.fs, &old_parent.fs) || existing.inode == old_parent.fs.root() {
         return Err(EBUSY); // bağlama noktası ya da kök
     }
-    old_parent.fs.rename(old_parent.inode, &old_name, new_parent.inode, &new_name)
+    old_parent
+        .fs
+        .rename(old_parent.inode, &old_name, new_parent.inode, &new_name)
 }
 
 /// Yoldaki dosyanın boyutunu ayarlar (`truncate`).
@@ -307,7 +327,9 @@ pub fn read_file(path: &str) -> Result<Vec<u8>, Errno> {
     let mut data = alloc::vec![0u8; stat.size as usize];
     let mut filled = 0;
     while filled < data.len() {
-        let count = resolved.fs.read(resolved.inode, filled as u64, &mut data[filled..])?;
+        let count = resolved
+            .fs
+            .read(resolved.inode, filled as u64, &mut data[filled..])?;
         if count == 0 {
             break;
         }

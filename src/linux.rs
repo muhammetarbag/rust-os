@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::elf::USER_TOP;
 use crate::scheduler::{self, UserMemory, Vma, VmaBacking};
-use crate::syscall::{self, EBADF, EFAULT, EINVAL, ENOMEM, ENOSYS, ESRCH, SyscallFrame};
+use crate::syscall::{self, EBADF, EFAULT, EINVAL, ENOMEM, ENOSYS, ENOTTY, ESRCH, SyscallFrame};
 use crate::vfs::{self, Errno};
 use crate::vmm::{self, AddressSpace};
 use crate::{boot, pit, pmm, process, sysfile, sysnet, tty};
@@ -18,6 +18,7 @@ const SYS_PPOLL: u64 = 271;
 const SYS_KILL: u64 = 62;
 const SYS_SETPGID: u64 = 109;
 const SYS_GETPGRP: u64 = 111;
+const SYS_GETPGID: u64 = 121;
 /// Bu OS'a özgü: terminalin ön plan süreç grubunu ayarlar (0 = yok).
 const SYS_TCSETPGRP: u64 = 402;
 /// Bu OS'a özgü: boş fiziksel çerçeve sayısını döndürür (testler için).
@@ -130,7 +131,16 @@ const MMAP_LIMIT: u64 = USER_STACK_TOP - USER_STACK_MAX_PAGES * PAGE;
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 const TCGETS: u64 = 0x5401;
+const TCSETS: u64 = 0x5402;
+const TCSETSW: u64 = 0x5403;
+const TCSETSF: u64 = 0x5404;
+const TIOCSPGRP: u64 = 0x5410;
+const TIOCGPGRP: u64 = 0x540f;
 const TIOCGWINSZ: u64 = 0x5413;
+const TIOCSWINSZ: u64 = 0x5414;
+const FIONREAD: u64 = 0x541b;
+const TIOCGPTN: u64 = 0x8004_5430;
+const TIOCSPTLCK: u64 = 0x4004_5431;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const F_DUPFD: u64 = 0;
 const F_GETFD: u64 = 1;
@@ -140,7 +150,6 @@ const F_SETFL: u64 = 4;
 const F_DUPFD_CLOEXEC: u64 = 1030;
 const SIGCHLD_ONLY_MASK: u64 = 0xFF;
 const ENODEV: i64 = -19;
-const ENOTTY: i64 = -25;
 const TICKS_PER_SECOND: u64 = 100;
 
 fn round_up(value: u64) -> u64 {
@@ -203,8 +212,15 @@ fn unmap_range(aspace: &AddressSpace, start: u64, length: u64) {
 fn find_mmap_range(memory: &UserMemory, aspace: &AddressSpace, length: u64) -> Result<u64, Errno> {
     let mut cursor = UserMemory::MMAP_BASE;
     loop {
-        let end = cursor.checked_add(length).filter(|&end| end <= MMAP_LIMIT).ok_or(ENOMEM)?;
-        if let Some(vma) = memory.vmas.iter().find(|vma| vma.start < end && cursor < vma.end) {
+        let end = cursor
+            .checked_add(length)
+            .filter(|&end| end <= MMAP_LIMIT)
+            .ok_or(ENOMEM)?;
+        if let Some(vma) = memory
+            .vmas
+            .iter()
+            .find(|vma| vma.start < end && cursor < vma.end)
+        {
             cursor = vma.end;
             continue;
         }
@@ -225,7 +241,14 @@ fn find_mmap_range(memory: &UserMemory, aspace: &AddressSpace, length: u64) -> R
     }
 }
 
-fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> Result<i64, Errno> {
+fn sys_mmap(
+    address: u64,
+    length: u64,
+    prot: u64,
+    flags: u64,
+    fd: u64,
+    offset: u64,
+) -> Result<i64, Errno> {
     if length == 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
         return Err(EINVAL);
     }
@@ -235,7 +258,10 @@ fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
     if flags & MAP_PRIVATE == 0 || flags & !(MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS) != 0 {
         return Err(EINVAL);
     }
-    let length = length.checked_add(PAGE - 1).map(|length| length & !(PAGE - 1)).ok_or(EINVAL)?;
+    let length = length
+        .checked_add(PAGE - 1)
+        .map(|length| length & !(PAGE - 1))
+        .ok_or(EINVAL)?;
     if length > MAX_MAPPING {
         return Err(ENOMEM);
     }
@@ -261,9 +287,14 @@ fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
         if address % PAGE != 0 {
             return Err(EINVAL);
         }
-        let end = address.checked_add(length).filter(|&end| end <= USER_TOP).ok_or(ENOMEM)?;
+        let end = address
+            .checked_add(length)
+            .filter(|&end| end <= USER_TOP)
+            .ok_or(ENOMEM)?;
         let stack_bottom = USER_STACK_TOP - USER_STACK_MAX_PAGES * PAGE;
-        if address < round_up(memory.brk) && end > memory.brk_start || address < USER_STACK_TOP && end > stack_bottom {
+        if address < round_up(memory.brk) && end > memory.brk_start
+            || address < USER_STACK_TOP && end > stack_bottom
+        {
             return Err(ENOMEM);
         }
         memory.remove_vma_range(address, end);
@@ -272,7 +303,10 @@ fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u
     } else {
         find_mmap_range(&memory, &aspace, length)?
     };
-    let end = start.checked_add(length).filter(|&end| end <= USER_TOP).ok_or(ENOMEM)?;
+    let end = start
+        .checked_add(length)
+        .filter(|&end| end <= USER_TOP)
+        .ok_or(ENOMEM)?;
     if !memory.add_vma(Vma {
         start,
         end,
@@ -290,8 +324,14 @@ fn sys_munmap(address: u64, length: u64) -> Result<i64, Errno> {
     if address % PAGE != 0 || length == 0 {
         return Err(EINVAL);
     }
-    let length = length.checked_add(PAGE - 1).map(|length| length & !(PAGE - 1)).ok_or(EINVAL)?;
-    let end = address.checked_add(length).filter(|&end| end <= USER_TOP).ok_or(ENOMEM)?;
+    let length = length
+        .checked_add(PAGE - 1)
+        .map(|length| length & !(PAGE - 1))
+        .ok_or(EINVAL)?;
+    let end = address
+        .checked_add(length)
+        .filter(|&end| end <= USER_TOP)
+        .ok_or(ENOMEM)?;
     let aspace = scheduler::current_aspace().ok_or(EINVAL)?;
     unmap_range(&aspace, address, length);
     let mut memory = scheduler::current_memory();
@@ -304,8 +344,14 @@ fn sys_mprotect(address: u64, length: u64, prot: u64) -> Result<i64, Errno> {
     if address % PAGE != 0 || length == 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
         return Err(EINVAL);
     }
-    let length = length.checked_add(PAGE - 1).map(|length| length & !(PAGE - 1)).ok_or(EINVAL)?;
-    let end = address.checked_add(length).filter(|&end| end <= USER_TOP).ok_or(ENOMEM)?;
+    let length = length
+        .checked_add(PAGE - 1)
+        .map(|length| length & !(PAGE - 1))
+        .ok_or(EINVAL)?;
+    let end = address
+        .checked_add(length)
+        .filter(|&end| end <= USER_TOP)
+        .ok_or(ENOMEM)?;
     let aspace = scheduler::current_aspace().ok_or(EINVAL)?;
     let mut memory = scheduler::current_memory();
     let mut page = address;
@@ -348,7 +394,14 @@ fn sys_brk(address: u64) -> i64 {
     let old_top = round_up(memory.brk);
     let new_top = round_up(address);
     if new_top > old_top {
-        if map_range(&aspace, old_top, new_top - old_top, vmm::USER | vmm::WRITABLE | vmm::NO_EXECUTE).is_err() {
+        if map_range(
+            &aspace,
+            old_top,
+            new_top - old_top,
+            vmm::USER | vmm::WRITABLE | vmm::NO_EXECUTE,
+        )
+        .is_err()
+        {
             return memory.brk as i64;
         }
     } else if new_top < old_top {
@@ -366,7 +419,11 @@ fn sys_kill(pid: i64, signal: i64) -> Result<i64, Errno> {
         scheduler::send_signal(pid as u64, signal)?;
         return Ok(0);
     }
-    let group = if pid == 0 { scheduler::current_pgid() } else { pid.unsigned_abs() };
+    let group = if pid == 0 {
+        scheduler::current_pgid()
+    } else {
+        pid.unsigned_abs()
+    };
     if !(0..=64).contains(&signal) {
         return Err(EINVAL);
     }
@@ -442,28 +499,51 @@ fn sys_readv(fd: u64, iov: u64, count: u64) -> Result<i64, Errno> {
 
 fn sys_ioctl(fd: u64, request: u64, argument: u64) -> Result<i64, Errno> {
     let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
+    let request = u64::from(request as u32);
     if !handle.is_tty() {
         return Err(ENOTTY);
     }
-    match request {
-        TCGETS => {
-            process::copy_to_user(argument, &[0u8; 60]).ok_or(EFAULT)?;
-            Ok(0)
-        }
-        TIOCGWINSZ => {
-            let mut size = [0u8; 8];
-            size[..2].copy_from_slice(&24u16.to_le_bytes());
-            size[2..4].copy_from_slice(&80u16.to_le_bytes());
-            process::copy_to_user(argument, &size).ok_or(EFAULT)?;
-            Ok(0)
-        }
-        _ => Err(ENOTTY),
+    let input_size = match request {
+        TCSETS | TCSETSW | TCSETSF => 36,
+        TIOCSWINSZ => 8,
+        TIOCSPGRP | TIOCSPTLCK => 4,
+        TCGETS | TIOCGPGRP | TIOCGWINSZ | FIONREAD | TIOCGPTN => 0,
+        _ => 0,
+    };
+    if !matches!(
+        request,
+        TCGETS
+            | TCSETS
+            | TCSETSW
+            | TCSETSF
+            | TIOCSPGRP
+            | TIOCGPGRP
+            | TIOCGWINSZ
+            | TIOCSWINSZ
+            | FIONREAD
+            | TIOCGPTN
+            | TIOCSPTLCK
+    ) {
+        return Err(ENOTTY);
     }
+    let input = if input_size == 0 {
+        None
+    } else {
+        Some(process::copy_from_user(argument, input_size).ok_or(EFAULT)?)
+    };
+    let output = handle.ioctl(request, input.as_deref())?;
+    if let Some(output) = output {
+        process::copy_to_user(argument, &output).ok_or(EFAULT)?;
+    }
+    Ok(0)
 }
 
 fn sys_uname(buffer: u64) -> Result<i64, Errno> {
     let mut data = [0u8; 65 * 6];
-    for (index, text) in ["RustOS", "rustos", "0.1", "m8", "x86_64", ""].iter().enumerate() {
+    for (index, text) in ["RustOS", "rustos", "0.1", "m8", "x86_64", ""]
+        .iter()
+        .enumerate()
+    {
         data[index * 65..index * 65 + text.len()].copy_from_slice(text.as_bytes());
     }
     process::copy_to_user(buffer, &data).ok_or(EFAULT)?;
@@ -472,12 +552,19 @@ fn sys_uname(buffer: u64) -> Result<i64, Errno> {
 
 fn uptime() -> (u64, u64) {
     let ticks = pit::ticks();
-    (ticks / TICKS_PER_SECOND, (ticks % TICKS_PER_SECOND) * (1_000_000_000 / TICKS_PER_SECOND))
+    (
+        ticks / TICKS_PER_SECOND,
+        (ticks % TICKS_PER_SECOND) * (1_000_000_000 / TICKS_PER_SECOND),
+    )
 }
 
 fn sys_clock_gettime(clock: u64, timespec: u64) -> Result<i64, Errno> {
     // CLOCK_REALTIME (0): RTC'den kurulan duvar saati; diğerleri (MONOTONIC...) açılıştan beri geçen süre.
-    let (seconds, nanoseconds) = if clock == 0 { crate::time::now_with_nanos() } else { uptime() };
+    let (seconds, nanoseconds) = if clock == 0 {
+        crate::time::now_with_nanos()
+    } else {
+        uptime()
+    };
     let mut data = [0u8; 16];
     data[..8].copy_from_slice(&seconds.to_le_bytes());
     data[8..].copy_from_slice(&nanoseconds.to_le_bytes());
@@ -509,11 +596,16 @@ fn sys_nanosleep(request: u64) -> Result<i64, Errno> {
     Ok(0)
 }
 
-fn sys_fcntl(fd: u64, command: u64) -> Result<i64, Errno> {
+fn sys_fcntl(fd: u64, command: u64, argument: u64) -> Result<i64, Errno> {
     let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
     match command {
-        F_GETFD | F_SETFD | F_SETFL => Ok(0),
-        F_GETFL => Ok(2), // O_RDWR
+        F_GETFD | F_SETFD => Ok(0),
+        F_SETFL => {
+            let mask = crate::files::O_NONBLOCK | 0o2000;
+            handle.set_status_flags((handle.status_flags() & !mask) | (argument & mask))?;
+            Ok(0)
+        }
+        F_GETFL => Ok(handle.status_flags() as i64),
         F_DUPFD | F_DUPFD_CLOEXEC => scheduler::fd_insert(handle).map(|new| new as i64),
         _ => Err(EINVAL),
     }
@@ -553,7 +645,9 @@ fn sys_getdents64(fd: u64, buffer: u64, length: u64) -> Result<i64, Errno> {
 
 /// Ana tabloda olmayan Linux çağrıları. `None`: bilinmiyor (çağıran `ENOSYS` döndürür).
 pub fn handle(frame: &mut SyscallFrame) -> i64 {
-    let (a, b, c, d, e, f) = (frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9);
+    let (a, b, c, d, e, f) = (
+        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+    );
     match frame.rax {
         SYS_MMAP => result(sys_mmap(a, b, c, d, e, f)),
         SYS_MUNMAP => result(sys_munmap(a, b)),
@@ -561,7 +655,8 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_BRK => sys_brk(a),
         SYS_MREMAP => ENOMEM, // musl realloc bu durumda kopyalayarak devam eder
         // Sahiplik/izin kavramı yok: chmod/chown kabul edilir ve yok sayılır. Sabit/sembolik bağ yok: EPERM (bağ desteklemeyen dosya sistemleri gibi).
-        SYS_MADVISE | SYS_SIGALTSTACK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN | SYS_LCHOWN | SYS_FCHOWNAT => 0,
+        SYS_MADVISE | SYS_SIGALTSTACK | SYS_CHMOD | SYS_FCHMOD | SYS_CHOWN | SYS_FCHOWN
+        | SYS_LCHOWN | SYS_FCHOWNAT => 0,
         SYS_LINK | SYS_SYMLINK => crate::syscall::EPERM,
         SYS_RT_SIGACTION => crate::signal::sys_rt_sigaction(a, b, c, d),
         SYS_RT_SIGPROCMASK => crate::signal::sys_rt_sigprocmask(a, b, c, d),
@@ -580,6 +675,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_KILL => result(sys_kill(a as i64, b as i64)),
         SYS_SETPGID => result(scheduler::set_pgid(a, b).map(|()| 0)),
         SYS_GETPGRP => scheduler::current_pgid() as i64,
+        SYS_GETPGID => result(scheduler::pgid(a).map(|pgid| pgid as i64)),
         SYS_MEMINFO => pmm::free_frames() as i64,
         SYS_SOCKET => sysnet::sys_socket(a, b),
         SYS_SENDTO => sysnet::sys_sendto(a, b, c, e, f),
@@ -609,7 +705,11 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
             data[8..16].copy_from_slice(&(online as u64).to_le_bytes());
             data[16..24].copy_from_slice(&heartbeat.to_le_bytes());
             data[24..32].copy_from_slice(&ap_ticks.to_le_bytes());
-            if process::copy_to_user(a, &data).is_none() { EFAULT } else { 0 }
+            if process::copy_to_user(a, &data).is_none() {
+                EFAULT
+            } else {
+                0
+            }
         }
         SYS_TCSETPGRP => {
             tty::set_foreground(a);
@@ -647,7 +747,7 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
             seconds as i64
         }
         SYS_NANOSLEEP => result(sys_nanosleep(a)),
-        SYS_FCNTL => result(sys_fcntl(a, b)),
+        SYS_FCNTL => result(sys_fcntl(a, b, c)),
         SYS_DUP => result(sys_dup(a)),
         SYS_DUP3 => sysfile::sys_dup2(a, b),
         SYS_ACCESS => result(sys_access(a)),
@@ -663,7 +763,9 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_UTIMENSAT => sysfile::sys_utimensat(a, b, c, d),
         SYS_LSTAT => sysfile::sys_stat(a, b),
         SYS_NEWFSTATAT => {
-            if d & AT_EMPTY_PATH != 0 && process::copy_cstr_from_user(b).is_some_and(|path| path.is_empty()) {
+            if d & AT_EMPTY_PATH != 0
+                && process::copy_cstr_from_user(b).is_some_and(|path| path.is_empty())
+            {
                 return sysfile::sys_fstat(a, c);
             }
             sysfile::sys_stat(b, c)
@@ -673,7 +775,11 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_VFORK => process::fork(frame),
         number => {
             // Hangi çağrının eksik olduğunu görmek için günlüğe yazılır.
-            crate::println!("[ENOSYS] bilinmeyen sistem cagrisi {} (surec {})", number, scheduler::current_id());
+            crate::println!(
+                "[ENOSYS] bilinmeyen sistem cagrisi {} (surec {})",
+                number,
+                scheduler::current_id()
+            );
             ENOSYS
         }
     }

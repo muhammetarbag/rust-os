@@ -1,13 +1,16 @@
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::sync::Mutex;
-use crate::syscall::{EACCES, EBADF, EINVAL, EMFILE, ENODEV, ENOTDIR, ENOTSOCK, ESPIPE};
+use crate::syscall::{EACCES, EBADF, EINVAL, EMFILE, ENODEV, ENOTDIR, ENOTSOCK, ENOTTY, ESPIPE};
+use crate::tty;
 use crate::vfs::{Errno, Kind, Resolved, Stat};
-use crate::{print, tty};
 
 const MAX_FDS: usize = 256;
+pub const O_NONBLOCK: u64 = 0o4000;
 
 pub const SEEK_SET: u32 = 0;
 pub const SEEK_CUR: u32 = 1;
@@ -49,6 +52,15 @@ pub trait Handle: Send + Sync {
     /// Terminal mi? (`isatty`, `ioctl` için)
     fn is_tty(&self) -> bool {
         false
+    }
+    fn ioctl(&self, _request: u64, _input: Option<&[u8]>) -> Result<Option<Vec<u8>>, Errno> {
+        Err(ENOTTY)
+    }
+    fn status_flags(&self) -> u64 {
+        2
+    }
+    fn set_status_flags(&self, _flags: u64) -> Result<(), Errno> {
+        Ok(())
     }
     /// `poll`/`select` için anlık hazır olma durumu (`POLLIN`, `POLLOUT`, `POLLHUP`, `POLLERR`); durumu değiştiren her yer
     /// `poll::notify()` çağırmalıdır. Varsayılan: normal dosyalar gibi her zaman okunabilir ve yazılabilir.
@@ -102,7 +114,7 @@ impl FdTable {
 
     /// 0, 1 ve 2 numaralı tanımlayıcılar konsola bağlı bir tablo.
     pub fn with_console() -> Self {
-        let console: Arc<dyn Handle> = Arc::new(Console);
+        let console: Arc<dyn Handle> = Arc::new(Console::new());
         Self {
             slots: alloc::vec![Some(console.clone()), Some(console.clone()), Some(console)],
         }
@@ -146,11 +158,21 @@ impl FdTable {
 }
 
 /// Konsol: yazma seri porta gider, okuma TTY'den (klavye ya da seri giriş) satır satır gelir.
-pub struct Console;
+pub struct Console {
+    flags: AtomicU64,
+}
+
+impl Console {
+    pub fn new() -> Self {
+        Self {
+            flags: AtomicU64::new(2),
+        }
+    }
+}
 
 impl Handle for Console {
     fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno> {
-        tty::read(buffer)
+        tty::read(buffer, self.status_flags() & O_NONBLOCK != 0)
     }
 
     fn poll_mask(&self) -> u32 {
@@ -158,16 +180,35 @@ impl Handle for Console {
     }
 
     fn write(&self, buffer: &[u8]) -> Result<usize, Errno> {
-        print!("{}", String::from_utf8_lossy(buffer));
+        tty::write_console(buffer);
         Ok(buffer.len())
     }
 
     fn stat(&self) -> Result<Stat, Errno> {
-        Ok(Stat { kind: Kind::Char, size: 0, mtime: 0, ino: 0, dev: 0 })
+        Ok(Stat {
+            kind: Kind::Char,
+            size: 0,
+            mtime: 0,
+            ino: 0,
+            dev: 0,
+        })
     }
 
     fn is_tty(&self) -> bool {
         true
+    }
+
+    fn ioctl(&self, request: u64, input: Option<&[u8]>) -> Result<Option<Vec<u8>>, Errno> {
+        tty::console_ioctl(request, input)
+    }
+
+    fn status_flags(&self) -> u64 {
+        self.flags.load(Ordering::Relaxed)
+    }
+
+    fn set_status_flags(&self, flags: u64) -> Result<(), Errno> {
+        self.flags.store(flags, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -182,17 +223,28 @@ pub struct FileHandle {
     readable: bool,
     writable: bool,
     append: bool,
+    flags: AtomicU64,
     state: Mutex<FileState>,
 }
 
 impl FileHandle {
-    pub fn new(resolved: Resolved, readable: bool, writable: bool, append: bool) -> Self {
+    pub fn new(
+        resolved: Resolved,
+        readable: bool,
+        writable: bool,
+        append: bool,
+        flags: u64,
+    ) -> Self {
         Self {
             resolved,
             readable,
             writable,
             append,
-            state: Mutex::new(FileState { offset: 0, dir_index: 0 }),
+            flags: AtomicU64::new(flags),
+            state: Mutex::new(FileState {
+                offset: 0,
+                dir_index: 0,
+            }),
         }
     }
 }
@@ -203,7 +255,10 @@ impl Handle for FileHandle {
             return Err(EBADF);
         }
         let mut state = self.state.lock();
-        let count = self.resolved.fs.read(self.resolved.inode, state.offset, buffer)?;
+        let count = self
+            .resolved
+            .fs
+            .read(self.resolved.inode, state.offset, buffer)?;
         state.offset += count as u64;
         Ok(count)
     }
@@ -216,7 +271,10 @@ impl Handle for FileHandle {
         if self.append {
             state.offset = self.resolved.fs.stat(self.resolved.inode)?.size;
         }
-        let count = self.resolved.fs.write(self.resolved.inode, state.offset, buffer)?;
+        let count = self
+            .resolved
+            .fs
+            .write(self.resolved.inode, state.offset, buffer)?;
         state.offset += count as u64;
         Ok(count)
     }
@@ -229,7 +287,10 @@ impl Handle for FileHandle {
             SEEK_END => self.resolved.fs.stat(self.resolved.inode)?.size as i64,
             _ => return Err(EINVAL),
         };
-        let new = base.checked_add(offset).filter(|&value| value >= 0).ok_or(EINVAL)?;
+        let new = base
+            .checked_add(offset)
+            .filter(|&value| value >= 0)
+            .ok_or(EINVAL)?;
         state.offset = new as u64;
         Ok(state.offset)
     }
@@ -252,6 +313,15 @@ impl Handle for FileHandle {
         self.resolved.fs.sync()
     }
 
+    fn status_flags(&self) -> u64 {
+        self.flags.load(Ordering::Relaxed)
+    }
+
+    fn set_status_flags(&self, flags: u64) -> Result<(), Errno> {
+        self.flags.store(flags, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn set_size(&self, size: u64) -> Result<(), Errno> {
         if !self.writable {
             return Err(EBADF);
@@ -270,7 +340,11 @@ impl Handle for FileHandle {
     fn getdents(&self, max: usize) -> Result<Vec<u8>, Errno> {
         let mut state = self.state.lock();
         let mut data = Vec::new();
-        while let Some(name) = self.resolved.fs.readdir(self.resolved.inode, state.dir_index)? {
+        while let Some(name) = self
+            .resolved
+            .fs
+            .readdir(self.resolved.inode, state.dir_index)?
+        {
             // struct linux_dirent64: ino(8) off(8) reclen(2) type(1) name(NUL'lu), 8 bayta hizalı.
             let record_length = (19 + name.len() + 1).next_multiple_of(8);
             if data.len() + record_length > max {

@@ -34,7 +34,7 @@ Bu dosya `rust-os`'u tek Büyük Çekirdek Kilitli (BKL) ve tek iş parçacıkl�
 - `sys_mmap` dosya destekli eşleme (`MAP_PRIVATE`, talep üzerine sayfa yükleme / demand paging; `tarfs`, `ramfs`, `ext2` dosyaları).
 - **Bitti ölçütü:** `tests/mmap_test.py` COW + `mprotect` korumasını, `munmap` sonrası yeniden tahsisi, dosya destekli `MAP_PRIVATE` okuma/yazma yalıtımını ve `meminfo` ile 0 çerçeve sızıntısını doğrular; `tests/run_all.py` firesiz geçer.
 
-## I2. `termios`, ANSI/VT100 konsol ve PTY (not: `m33`, test: `tests/tty_test.py`)
+## I2. `termios`, ANSI/VT100 konsol ve PTY  <- BİTTİ (2026-12-14; `docs/notes/m33-termios-ansi-pty.md`, `tests/tty_test.py`)
 
 - `src/tty.rs` ve `src/linux.rs` (`sys_ioctl`): `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF`, `TIOCSWINSZ`, `TIOCGPGRP`/`TIOCSPGRP`; kurallı (canonical) ve ham (raw) kip, `ECHO`, `ISIG`, `VMIN`/`VTIME`, pencere boyutu değişiminde `SIGWINCH`.
 - `src/fbcon.rs`: 16 renk ile temel ANSI/CSI kaçış dizileri (`\x1b[...m`, imleç taşıma `H`/`A`/`B`/`C`/`D`, ekran ve satır temizleme `J`/`K`) ve görünür imleç.
@@ -79,3 +79,4 @@ Bu dosya `rust-os`'u tek Büyük Çekirdek Kilitli (BKL) ve tek iş parçacıkl�
 |---|---|---|---|
 | I0 | 2026-12-14 | (git log, `roadmap-4-i0`) | `third_party/` taşıma, 3 worktree temizliği, Rust `1.100.1` + `x86_64-unknown-none`, 23/23 yeşil, SMP 1/2/4 taban ölçümü, 8/8 `race-probe` temiz |
 | I1 | 2026-12-14 | (git log, `roadmap-4-i1`) | Sıralı VMA tablosu, COW uyumlu `mprotect` + `PROT_NONE`, dosya destekli `MAP_PRIVATE` demand paging, NMI TLB shootdown + `ONLINE_MASK`; 24/24 test (`smp_test` 105 -> 7 sn), 2/2 SMP 4 `race-probe` temiz |
+| I2 | 2026-12-14 | (git log, `roadmap-4-i2`) | 36 bayt `Termios` ABI, canonical/raw kip + `VMIN`/`VTIME`, `O_NONBLOCK`, 16 renk ANSI/VT100 + imleçli `fbcon`, `/dev/ptmx` + `/dev/pts/N` + `/dev/tty` PTY, BusyBox `vi`/`stty`; 25/25 test, 2/2 SMP 4 `race-probe` temiz |

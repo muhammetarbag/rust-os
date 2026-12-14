@@ -37,6 +37,7 @@ pub const EPERM: i64 = -1;
 pub const ENOENT: i64 = -2;
 pub const ESRCH: i64 = -3;
 pub const EINTR: i64 = -4;
+pub const ENOTTY: i64 = -25;
 pub const EIO: i64 = -5;
 pub const EFBIG: i64 = -27;
 pub const EBADF: i64 = -9;
@@ -190,12 +191,16 @@ impl SyscallFrame {
 }
 
 fn write_msr(msr: u32, value: u64) {
-    unsafe { asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack, preserves_flags))
+    };
 }
 
 fn read_msr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
-    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("rdmsr", in("ecx") msr, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags))
+    };
     ((high as u64) << 32) | low as u64
 }
 

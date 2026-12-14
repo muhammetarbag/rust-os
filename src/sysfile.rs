@@ -101,20 +101,35 @@ pub fn sys_chdir(path_ptr: u64) -> i64 {
     })())
 }
 
+fn open_path(path: &str, flags: u64) -> Result<i64, i64> {
+    let access = flags & 3;
+    let writable = access == O_WRONLY || access == O_RDWR;
+    let readable = access != O_WRONLY;
+    let options = OpenOptions {
+        create: flags & O_CREAT != 0,
+        truncate: flags & O_TRUNC != 0,
+        write: writable,
+    };
+    let resolved = vfs::open(path, &options)?;
+    let handle = match resolved.fs.open_handle(resolved.inode, flags)? {
+        Some(handle) => handle,
+        None => Arc::new(FileHandle::new(
+            resolved,
+            readable,
+            writable,
+            flags & O_APPEND != 0,
+            flags,
+        )),
+    };
+    handle.set_status_flags(flags & (3 | O_APPEND | crate::files::O_NONBLOCK))?;
+    scheduler::fd_insert(handle).map(|fd| fd as i64)
+}
+
+/// `open` ve Linux `openat` aynı yol çözümleme ve Handle oluşturma yolunu kullanır.
 pub fn sys_open(path_ptr: u64, flags: u64) -> i64 {
     result((|| {
         let path = user_path(path_ptr)?;
-        let access = flags & 3;
-        let writable = access == O_WRONLY || access == O_RDWR;
-        let readable = access != O_WRONLY;
-        let options = OpenOptions {
-            create: flags & O_CREAT != 0,
-            truncate: flags & O_TRUNC != 0,
-            write: writable,
-        };
-        let resolved = vfs::open(&path, &options)?;
-        let handle = Arc::new(FileHandle::new(resolved, readable, writable, flags & O_APPEND != 0));
-        scheduler::fd_insert(handle).map(|fd| fd as i64)
+        open_path(&path, flags)
     })())
 }
 
@@ -152,7 +167,9 @@ pub fn sys_write(fd: u64, buffer: u64, length: u64) -> i64 {
 pub fn sys_lseek(fd: u64, offset: u64, whence: u64) -> i64 {
     result((|| {
         let handle = scheduler::current_fd(fd as usize).ok_or(EBADF)?;
-        handle.seek(offset as i64, whence as u32).map(|position| position as i64)
+        handle
+            .seek(offset as i64, whence as u32)
+            .map(|position| position as i64)
     })())
 }
 
