@@ -10,7 +10,6 @@ const STUB_COUNT: usize = 64; // 0-31 işlemci istisnaları, 32-47 PIC IRQ'ları
 pub const IRQ_BASE: u8 = 32;
 pub const VECTOR_LAPIC_TIMER: u64 = crate::lapic::VECTOR_LAPIC_TIMER as u64;
 pub const VECTOR_IPI_RESCHED: u64 = crate::lapic::VECTOR_IPI_RESCHED as u64;
-pub const VECTOR_IPI_TLB: u64 = crate::lapic::VECTOR_IPI_TLB as u64;
 const VECTOR_BREAKPOINT: u64 = 3;
 const VECTOR_DOUBLE_FAULT: u64 = 8;
 const VECTOR_GENERAL_PROTECTION: u64 = 13;
@@ -60,25 +59,37 @@ global_asm!(
         push r13
         push r14
         push r15
+        cmp qword ptr [rsp + 120], 2
+        je 4f
         test byte ptr [rsp + 144], 3
         jz 1f
         /* Ring 3 kullanici kipinden geldik: cekirdek GS yukle */
         swapgs
-        /* TLB shootdown IPI (50) BKL gerektirmez; BKL almak deadlock yaratir */
-        cmp qword ptr [rsp + 120], 50
-        je 3f
         call bkl_lock
         mov rdi, rsp
         cld
         call interrupt_handler
+        cli
         call bkl_unlock_isr
         swapgs
         jmp 2f
-    3:
+    4:
+        /* NMI can catch the tiny swapgs-to-iret window, so inspect the active GS base. */
+        mov r12d, 0
+        mov ecx, 0xC0000101
+        rdmsr
+        test edx, 0x80000000
+        jnz 5f
+        swapgs
+        mov r12d, 1
+    5:
         mov rdi, rsp
         cld
         call interrupt_handler
+        test r12d, r12d
+        jz 6f
         swapgs
+    6:
         jmp 2f
     1:
         /* Ring 0 cekirdek kipinden geldik: zaten cekirdekteyiz, BKL alma, dogrudan isle */
@@ -222,19 +233,36 @@ pub fn init_cpu() {
 
 #[unsafe(no_mangle)]
 extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
+    if frame.vector == 2 && crate::smp::handle_tlb_nmi() {
+        return;
+    }
+
+    let fault_address = if frame.vector == VECTOR_PAGE_FAULT {
+        cpu::read_cr2()
+    } else {
+        0
+    };
     // Kullanıcı kodunun, fork sonrası paylaşılan (copy-on-write) bir sayfaya yazması hata değildir:
     // sayfa kopyalanır ve komut yeniden denenir. Hata kodu: bit 0 = sayfa mevcut, bit 1 = yazma.
-    if frame.vector == VECTOR_PAGE_FAULT && frame.cs & 3 == 3 && frame.error_code & 0b11 == 0b11 && process::handle_copy_on_write_fault(cpu::read_cr2()) {
+    if frame.vector == VECTOR_PAGE_FAULT && frame.cs & 3 == 3 && frame.error_code & 0b11 == 0b11 && process::handle_copy_on_write_fault(fault_address) {
+        return;
+    }
+    // Eşlenmemiş VMA sayfaları anonim ya da dosya içeriğiyle yüklenir.
+    if frame.vector == VECTOR_PAGE_FAULT
+        && frame.cs & 3 == 3
+        && frame.error_code & 1 == 0
+        && process::handle_vma_fault(fault_address, frame.error_code)
+    {
         return;
     }
     // Eşli olmayan yığın sayfasına erişim (hata kodu bit 0 = 0): yığın büyür ve komut yeniden denenir.
-    if frame.vector == VECTOR_PAGE_FAULT && frame.cs & 3 == 3 && frame.error_code & 1 == 0 && process::handle_stack_growth(cpu::read_cr2(), frame.rsp) {
+    if frame.vector == VECTOR_PAGE_FAULT && frame.cs & 3 == 3 && frame.error_code & 1 == 0 && process::handle_stack_growth(fault_address, frame.rsp) {
         return;
     }
     // Kullanıcı programının yaptığı hata kernel'i değil yalnızca o süreci etkiler: sinyal (SIGSEGV...) olarak iletilir;
     // işleyici yoksa süreç sonlandırılır (`user_fault` dönmez).
     if frame.vector < IRQ_BASE as u64 && frame.cs & 3 == 3 {
-        process::user_fault(frame.vector, frame.rip, frame.error_code);
+        process::user_fault(frame.vector, frame.rip, frame.error_code, fault_address);
         deliver_signals(frame);
         return;
     }
@@ -282,10 +310,6 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
             crate::lapic::eoi();
             scheduler::set_need_resched();
         }
-        VECTOR_IPI_TLB => {
-            crate::lapic::eoi();
-            crate::smp::handle_tlb_ipi();
-        }
         VECTOR_KEYBOARD => {
             let scancode = unsafe { port::inb(0x60) };
             if let Some(character) = keyboard::translate(scancode) {
@@ -317,7 +341,7 @@ extern "C" fn interrupt_handler(frame: &mut InterruptFrame) {
     }
 
     // Zamanlayıcı dışı bir kesme (disk, ağ, klavye, IPI) bir görevi uyandırdıysa hemen yeniden zamanla.
-    if frame.vector != VECTOR_TIMER && frame.vector != VECTOR_LAPIC_TIMER && frame.vector != VECTOR_IPI_TLB && frame.vector >= IRQ_BASE as u64 {
+    if frame.vector != VECTOR_TIMER && frame.vector != VECTOR_LAPIC_TIMER && frame.vector >= IRQ_BASE as u64 {
         scheduler::preempt_after_irq();
     }
 

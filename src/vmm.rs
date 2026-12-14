@@ -159,6 +159,14 @@ impl AddressSpace {
 
     /// Var olan bir eşlemenin bayraklarını (yazılabilir, çalıştırılabilir...) değiştirir.
     pub fn set_flags(&self, virt: u64, flags: u64) -> Result<(), MapError> {
+        self.set_flags_no_flush(virt, flags)?;
+        if self.is_current() {
+            invalidate(virt);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_flags_no_flush(&self, virt: u64, flags: u64) -> Result<(), MapError> {
         if virt % pmm::FRAME_SIZE != 0 {
             return Err(MapError::Unaligned);
         }
@@ -166,12 +174,17 @@ impl AddressSpace {
         let indices = indices(virt);
         let mut current = self.root;
         for &index in &indices[..3] {
-            let entry = unsafe { table(current).add(index).read() };
+            let entry_ptr = unsafe { table(current).add(index) };
+            let mut entry = unsafe { entry_ptr.read() };
             if entry & PRESENT == 0 {
                 return Err(MapError::NotMapped);
             }
             if entry & HUGE != 0 {
                 return Err(MapError::HugePageInTheWay);
+            }
+            if flags & USER != 0 && entry & USER == 0 {
+                entry |= USER;
+                unsafe { entry_ptr.write(entry) };
             }
             current = entry & ADDRESS_MASK;
         }
@@ -180,16 +193,13 @@ impl AddressSpace {
         if entry & PRESENT == 0 {
             return Err(MapError::NotMapped);
         }
-        // Copy-on-write sayfa yazılabilir yapılmak istenirse yazma izni yine ilk yazmada (kopyalayarak) verilir.
-        let flags = if entry & COPY_ON_WRITE != 0 {
+        let phys = entry & ADDRESS_MASK;
+        let flags = if flags & WRITABLE != 0 && pmm::is_shared(phys) {
             (flags & !WRITABLE) | COPY_ON_WRITE
         } else {
-            flags
+            flags & !COPY_ON_WRITE
         };
         unsafe { entry_ptr.write((entry & ADDRESS_MASK) | flags | PRESENT) };
-        if self.is_current() {
-            invalidate(virt);
-        }
         Ok(())
     }
 
@@ -360,7 +370,7 @@ impl AddressSpace {
             }
         });
         if self.is_current() {
-            write_cr3(self.root); // ebeveynin değişen girişleri için TLB'yi boşalt
+            crate::smp::tlb_shootdown(0); // ebeveynin değişen girişleri için TLB'yi boşalt
         }
         match result {
             Ok(()) => Ok(copy),

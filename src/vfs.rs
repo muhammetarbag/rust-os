@@ -182,6 +182,7 @@ fn find_mount(components: &[String]) -> (Arc<dyn Filesystem>, usize) {
     (mount.fs.clone(), length)
 }
 
+#[derive(Clone)]
 pub struct Resolved {
     pub fs: Arc<dyn Filesystem>,
     pub inode: InodeId,

@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 
 use crate::elf::USER_TOP;
-use crate::scheduler;
+use crate::scheduler::{self, UserMemory, Vma, VmaBacking};
 use crate::syscall::{self, EBADF, EFAULT, EINVAL, ENOMEM, ENOSYS, ESRCH, SyscallFrame};
 use crate::vfs::{self, Errno};
 use crate::vmm::{self, AddressSpace};
@@ -115,12 +115,18 @@ const SYS_PIPE2: u64 = 293;
 const SYS_GETRANDOM: u64 = 318;
 
 const PAGE: u64 = pmm::FRAME_SIZE;
+const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
+const MAP_SHARED: u64 = 0x01;
+const MAP_PRIVATE: u64 = 0x02;
 const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
 const MAX_MAPPING: u64 = 256 * 1024 * 1024;
 const MAX_BRK_GROWTH: u64 = 128 * 1024 * 1024;
+const USER_STACK_TOP: u64 = 0x0000_7FFF_FFFF_F000;
+const USER_STACK_MAX_PAGES: u64 = 2048;
+const MMAP_LIMIT: u64 = USER_STACK_TOP - USER_STACK_MAX_PAGES * PAGE;
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 const TCGETS: u64 = 0x5401;
@@ -142,7 +148,7 @@ fn round_up(value: u64) -> u64 {
 }
 
 fn page_flags(prot: u64) -> u64 {
-    let mut flags = vmm::USER;
+    let mut flags = if prot == 0 { 0 } else { vmm::USER };
     if prot & PROT_WRITE != 0 {
         flags |= vmm::WRITABLE;
     }
@@ -194,35 +200,88 @@ fn unmap_range(aspace: &AddressSpace, start: u64, length: u64) {
     }
 }
 
-fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, _fd: u64, _offset: u64) -> Result<i64, Errno> {
-    if length == 0 {
+fn find_mmap_range(memory: &UserMemory, aspace: &AddressSpace, length: u64) -> Result<u64, Errno> {
+    let mut cursor = UserMemory::MMAP_BASE;
+    loop {
+        let end = cursor.checked_add(length).filter(|&end| end <= MMAP_LIMIT).ok_or(ENOMEM)?;
+        if let Some(vma) = memory.vmas.iter().find(|vma| vma.start < end && cursor < vma.end) {
+            cursor = vma.end;
+            continue;
+        }
+        let mut page = cursor;
+        let mut collision = None;
+        while page < end {
+            if aspace.lookup(page).is_some() {
+                collision = Some(page);
+                break;
+            }
+            page += PAGE;
+        }
+        if let Some(page) = collision {
+            cursor = page.checked_add(PAGE).ok_or(ENOMEM)?;
+            continue;
+        }
+        return Ok(cursor);
+    }
+}
+
+fn sys_mmap(address: u64, length: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> Result<i64, Errno> {
+    if length == 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
         return Err(EINVAL);
     }
-    if flags & MAP_ANONYMOUS == 0 {
-        return Err(ENODEV); // dosya destekli mmap yok
+    if flags & MAP_SHARED != 0 {
+        return Err(ENODEV);
     }
-    let length = round_up(length);
+    if flags & MAP_PRIVATE == 0 || flags & !(MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS) != 0 {
+        return Err(EINVAL);
+    }
+    let length = length.checked_add(PAGE - 1).map(|length| length & !(PAGE - 1)).ok_or(EINVAL)?;
     if length > MAX_MAPPING {
         return Err(ENOMEM);
     }
+    if flags & MAP_ANONYMOUS == 0 && offset % PAGE != 0 {
+        return Err(EINVAL);
+    }
+    if flags & MAP_ANONYMOUS == 0 && offset.checked_add(length).is_none() {
+        return Err(EINVAL);
+    }
     let aspace = scheduler::current_aspace().ok_or(EINVAL)?;
     let mut memory = scheduler::current_memory();
+    let backing = if flags & MAP_ANONYMOUS == 0 {
+        let handle = scheduler::current_fd(usize::try_from(fd).map_err(|_| EBADF)?).ok_or(EBADF)?;
+        Some(VmaBacking {
+            resolved: handle.mmap_backing()?,
+            file_offset: offset,
+        })
+    } else {
+        None
+    };
 
     let start = if flags & MAP_FIXED != 0 {
         if address % PAGE != 0 {
             return Err(EINVAL);
         }
-        if address.checked_add(length).is_none_or(|end| end > USER_TOP) {
+        let end = address.checked_add(length).filter(|&end| end <= USER_TOP).ok_or(ENOMEM)?;
+        let stack_bottom = USER_STACK_TOP - USER_STACK_MAX_PAGES * PAGE;
+        if address < round_up(memory.brk) && end > memory.brk_start || address < USER_STACK_TOP && end > stack_bottom {
             return Err(ENOMEM);
         }
+        memory.remove_vma_range(address, end);
         unmap_range(&aspace, address, length);
         address
     } else {
-        let start = memory.mmap_next;
-        memory.mmap_next = start + length;
-        start
+        find_mmap_range(&memory, &aspace, length)?
     };
-    map_range(&aspace, start, length, page_flags(prot))?;
+    let end = start.checked_add(length).filter(|&end| end <= USER_TOP).ok_or(ENOMEM)?;
+    if !memory.add_vma(Vma {
+        start,
+        end,
+        prot: prot as u8,
+        flags: flags as u32,
+        backing,
+    }) {
+        return Err(ENOMEM);
+    }
     scheduler::set_memory(memory);
     Ok(start as i64)
 }
@@ -231,20 +290,48 @@ fn sys_munmap(address: u64, length: u64) -> Result<i64, Errno> {
     if address % PAGE != 0 || length == 0 {
         return Err(EINVAL);
     }
+    let length = length.checked_add(PAGE - 1).map(|length| length & !(PAGE - 1)).ok_or(EINVAL)?;
+    let end = address.checked_add(length).filter(|&end| end <= USER_TOP).ok_or(ENOMEM)?;
     let aspace = scheduler::current_aspace().ok_or(EINVAL)?;
-    unmap_range(&aspace, address, round_up(length));
+    unmap_range(&aspace, address, length);
+    let mut memory = scheduler::current_memory();
+    memory.remove_vma_range(address, end);
+    scheduler::set_memory(memory);
     Ok(0)
 }
 
 fn sys_mprotect(address: u64, length: u64, prot: u64) -> Result<i64, Errno> {
-    if address % PAGE != 0 {
+    if address % PAGE != 0 || length == 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
         return Err(EINVAL);
     }
+    let length = length.checked_add(PAGE - 1).map(|length| length & !(PAGE - 1)).ok_or(EINVAL)?;
+    let end = address.checked_add(length).filter(|&end| end <= USER_TOP).ok_or(ENOMEM)?;
     let aspace = scheduler::current_aspace().ok_or(EINVAL)?;
-    let mut offset = 0;
-    while offset < round_up(length) {
-        aspace.set_flags(address + offset, page_flags(prot)).map_err(|_| ENOMEM)?;
-        offset += PAGE;
+    let mut memory = scheduler::current_memory();
+    let mut page = address;
+    while page < end {
+        if memory.vma_at(page).is_none() && aspace.lookup(page).is_none() {
+            return Err(ENOMEM);
+        }
+        page += PAGE;
+    }
+    let batch = length / PAGE > 32;
+    page = address;
+    while page < end {
+        if aspace.lookup(page).is_some() {
+            let result = if batch {
+                aspace.set_flags_no_flush(page, page_flags(prot))
+            } else {
+                aspace.set_flags(page, page_flags(prot))
+            };
+            result.map_err(|_| ENOMEM)?;
+        }
+        page += PAGE;
+    }
+    memory.protect_vma_range(address, end, prot as u8);
+    scheduler::set_memory(memory);
+    if batch {
+        crate::smp::tlb_shootdown(0);
     }
     Ok(0)
 }

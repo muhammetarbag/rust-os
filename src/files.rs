@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::sync::Mutex;
-use crate::syscall::{EBADF, EINVAL, EMFILE, ENOTDIR, ENOTSOCK, ESPIPE};
+use crate::syscall::{EACCES, EBADF, EINVAL, EMFILE, ENODEV, ENOTDIR, ENOTSOCK, ESPIPE};
 use crate::vfs::{Errno, Kind, Resolved, Stat};
 use crate::{print, tty};
 
@@ -23,6 +23,9 @@ pub trait Handle: Send + Sync {
     }
     fn stat(&self) -> Result<Stat, Errno> {
         Err(EBADF)
+    }
+    fn mmap_backing(&self) -> Result<Resolved, Errno> {
+        Err(ENODEV)
     }
     fn readdir(&self, _index: usize) -> Result<Option<String>, Errno> {
         Err(ENOTDIR)
@@ -233,6 +236,16 @@ impl Handle for FileHandle {
 
     fn stat(&self) -> Result<Stat, Errno> {
         self.resolved.stat()
+    }
+
+    fn mmap_backing(&self) -> Result<Resolved, Errno> {
+        if !self.readable {
+            return Err(EACCES);
+        }
+        if self.resolved.stat()?.kind != Kind::File {
+            return Err(ENODEV);
+        }
+        Ok(self.resolved.clone())
     }
 
     fn sync(&self) -> Result<(), Errno> {

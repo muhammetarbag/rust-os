@@ -12,7 +12,7 @@ use crate::fpu::FpuState;
 use crate::kstack::KernelStack;
 use crate::sync::SpinLock;
 use crate::syscall::{self, EINVAL, EPERM, ESRCH, SyscallFrame};
-use crate::vfs::Errno;
+use crate::vfs::{Errno, Resolved};
 use crate::vmm::AddressSpace;
 use crate::{cpu, pit, smp};
 
@@ -178,13 +178,54 @@ pub fn default_ignored(signal: i32) -> bool {
     matches!(signal, SIGCHLD | SIGCONT | SIGURG | SIGWINCH)
 }
 
-/// Bir sürecin kullanıcı alanı bellek durumu: `brk` yığını, anonim `mmap` bölgesi ve
-/// iş parçacığı yerel depolaması için FS tabanı (`arch_prctl`).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+pub struct VmaBacking {
+    pub resolved: Resolved,
+    pub file_offset: u64,
+}
+
+#[derive(Clone)]
+pub struct Vma {
+    pub start: u64,
+    pub end: u64,
+    pub prot: u8,
+    pub flags: u32,
+    pub backing: Option<VmaBacking>,
+}
+
+impl Vma {
+    fn slice(&self, start: u64, end: u64) -> Self {
+        let mut vma = self.clone();
+        if let Some(backing) = &mut vma.backing {
+            backing.file_offset += start - self.start;
+        }
+        vma.start = start;
+        vma.end = end;
+        vma
+    }
+
+    fn can_merge(&self, other: &Self) -> bool {
+        if self.end != other.start || self.prot != other.prot || self.flags != other.flags {
+            return false;
+        }
+        match (&self.backing, &other.backing) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                Arc::ptr_eq(&left.resolved.fs, &right.resolved.fs)
+                    && left.resolved.inode == right.resolved.inode
+                    && left.file_offset + (self.end - self.start) == right.file_offset
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Sürecin kullanıcı belleği üstverisi: `brk`, mmap VMA'ları ve `arch_prctl` FS tabanı.
+#[derive(Clone)]
 pub struct UserMemory {
     pub brk_start: u64,
     pub brk: u64,
-    pub mmap_next: u64,
+    pub vmas: Vec<Vma>,
     pub fs_base: u64,
 }
 
@@ -195,9 +236,78 @@ impl UserMemory {
         Self {
             brk_start,
             brk: brk_start,
-            mmap_next: Self::MMAP_BASE,
+            vmas: Vec::new(),
             fs_base: 0,
         }
+    }
+
+    pub fn vma_at(&self, address: u64) -> Option<&Vma> {
+        self.vmas.iter().find(|vma| vma.start <= address && address < vma.end)
+    }
+
+    pub fn add_vma(&mut self, vma: Vma) -> bool {
+        if self.vmas.iter().any(|existing| existing.start < vma.end && vma.start < existing.end) {
+            return false;
+        }
+        let index = self.vmas.partition_point(|existing| existing.start < vma.start);
+        self.vmas.insert(index, vma);
+        self.merge_vmas();
+        true
+    }
+
+    pub fn remove_vma_range(&mut self, start: u64, end: u64) {
+        let mut updated = Vec::with_capacity(self.vmas.len() + 1);
+        for vma in self.vmas.drain(..) {
+            if vma.end <= start || vma.start >= end {
+                updated.push(vma);
+                continue;
+            }
+            if vma.start < start {
+                updated.push(vma.slice(vma.start, start));
+            }
+            if vma.end > end {
+                updated.push(vma.slice(end, vma.end));
+            }
+        }
+        self.vmas = updated;
+        self.merge_vmas();
+    }
+
+    pub fn protect_vma_range(&mut self, start: u64, end: u64, prot: u8) {
+        let mut updated = Vec::with_capacity(self.vmas.len() + 2);
+        for vma in self.vmas.drain(..) {
+            if vma.end <= start || vma.start >= end {
+                updated.push(vma);
+                continue;
+            }
+            let protected_start = vma.start.max(start);
+            let protected_end = vma.end.min(end);
+            if vma.start < protected_start {
+                updated.push(vma.slice(vma.start, protected_start));
+            }
+            let mut protected = vma.slice(protected_start, protected_end);
+            protected.prot = prot;
+            updated.push(protected);
+            if vma.end > protected_end {
+                updated.push(vma.slice(protected_end, vma.end));
+            }
+        }
+        self.vmas = updated;
+        self.merge_vmas();
+    }
+
+    fn merge_vmas(&mut self) {
+        let mut merged: Vec<Vma> = Vec::with_capacity(self.vmas.len());
+        for vma in self.vmas.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if last.can_merge(&vma) {
+                    last.end = vma.end;
+                    continue;
+                }
+            }
+            merged.push(vma);
+        }
+        self.vmas = merged;
     }
 }
 
@@ -986,7 +1096,7 @@ pub fn current_memory() -> UserMemory {
     let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    scheduler.tasks[index].memory
+    scheduler.tasks[index].memory.clone()
 }
 
 pub fn set_memory(memory: UserMemory) {

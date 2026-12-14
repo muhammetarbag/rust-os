@@ -45,6 +45,7 @@ pub static mut PER_CPU: [PerCpu; MAX_CPUS] = [const {
 
 /// Limine'in başlattığı AP'lerin sayısı.
 static ONLINE: AtomicU32 = AtomicU32::new(0);
+static ONLINE_MASK: AtomicU32 = AtomicU32::new(1);
 /// Toplam çekirdek sayısı (BSP dahil), AP'lerin ortak nabız sayacı ve AP yerel zamanlayıcı vuruşları.
 static TOTAL: AtomicU32 = AtomicU32::new(1);
 static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
@@ -111,6 +112,8 @@ unsafe extern "C" fn ap_main(cpu: &Cpu) -> ! {
 
     crate::bkl::raw_lock();
     crate::scheduler::init_ap(cpu_id);
+    flush_local_tlb(0);
+    ONLINE_MASK.fetch_or(1 << cpu_id, Ordering::Release);
     ONLINE.fetch_add(1, Ordering::SeqCst);
     crate::bkl::raw_unlock();
     crate::scheduler::idle_loop();
@@ -158,13 +161,15 @@ pub fn online_cpus() -> u32 {
     1 + ONLINE.load(Ordering::Relaxed)
 }
 
-static TLB_LOCK: SpinLock<()> = SpinLock::new(());
-static TLB_TARGET_VADDR: AtomicU64 = AtomicU64::new(0);
-static TLB_ACK_COUNT: AtomicU32 = AtomicU32::new(0);
+pub(crate) fn online_cpu_mask() -> u32 {
+    ONLINE_MASK.load(Ordering::Acquire)
+}
 
-/// Bir sanal adres (veya 0 ise tüm adres alanı) için yerel TLB'yi temizler ve
-/// çoklu çekirdek aktifse diğer çekirdeklere IPI gönderip hepsinin onaylamasını (ACK) bekler.
-pub fn tlb_shootdown(vaddr: u64) {
+static TLB_GENERATION: AtomicU64 = AtomicU64::new(0);
+static TLB_SEEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static TLB_LOCK: SpinLock<()> = SpinLock::new(());
+
+fn flush_local_tlb(vaddr: u64) {
     if vaddr == 0 {
         let cr3: u64;
         unsafe {
@@ -174,43 +179,62 @@ pub fn tlb_shootdown(vaddr: u64) {
     } else {
         unsafe {
             asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
-        }
-    }
-
-    let targets = ONLINE.load(Ordering::Acquire);
-    if targets == 0 {
-        return;
-    }
-
-    let _guard = TLB_LOCK.lock();
-    TLB_TARGET_VADDR.store(vaddr, Ordering::Relaxed);
-    TLB_ACK_COUNT.store(0, Ordering::Release);
-
-    lapic::send_tlb_ipi();
-
-    let mut spins = 0u64;
-    while TLB_ACK_COUNT.load(Ordering::Acquire) < targets {
-        core::hint::spin_loop();
-        spins += 1;
-        if spins > 5_000_000 {
-            break;
         }
     }
 }
 
-/// Diğer çekirdekten gelen VECTOR_IPI_TLB kesmesini işler: TLB'yi temizler ve onay sayacını artırır.
-pub fn handle_tlb_ipi() {
-    let vaddr = TLB_TARGET_VADDR.load(Ordering::Relaxed);
-    if vaddr == 0 {
-        let cr3: u64;
-        unsafe {
-            asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
-            asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+/// Bir sanal adres (veya 0 ise tüm adres alanı) için yerel TLB'yi temizler ve
+/// çoklu çekirdek aktifse diğer çekirdeklere NMI gönderip hepsinin onaylamasını (ACK) bekler.
+pub fn tlb_shootdown(vaddr: u64) {
+    flush_local_tlb(vaddr);
+    let online_mask = online_cpu_mask();
+    let cpu_id = current_cpu_id();
+    assert!(
+        cpu_id < MAX_CPUS,
+        "TLB shootdown CPU id out of range: cpu={}, maximum={}",
+        cpu_id,
+        MAX_CPUS
+    );
+    if online_mask & !(1 << cpu_id) == 0 {
+        return;
+    }
+
+    let _guard = TLB_LOCK.lock();
+    let generation = TLB_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    lapic::send_tlb_ipi(online_mask);
+
+    for target in 0..MAX_CPUS {
+        if target == cpu_id || online_mask & (1 << target) == 0 {
+            continue;
         }
-    } else {
-        unsafe {
-            asm!("invlpg [{}]", in(reg) vaddr, options(nostack, preserves_flags));
+        let mut spins = 0u64;
+        while TLB_SEEN[target].load(Ordering::Acquire) < generation {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins > 100_000_000 {
+                panic!(
+                    "TLB shootdown timed out: cpu={}, target={}, vaddr={:#x}, generation={}, seen={}",
+                    cpu_id,
+                    target,
+                    vaddr,
+                    generation,
+                    TLB_SEEN[target].load(Ordering::Acquire)
+                );
+            }
         }
     }
-    TLB_ACK_COUNT.fetch_add(1, Ordering::Release);
+}
+
+/// TLB shootdown NMI'sini işler; istek yoksa başka bir NMI'yi normal istisna yoluna bırakır.
+pub fn handle_tlb_nmi() -> bool {
+    let cpu_id = current_cpu_id();
+    let generation = TLB_GENERATION.load(Ordering::Acquire);
+    if generation <= TLB_SEEN[cpu_id].load(Ordering::Acquire) {
+        return false;
+    }
+    flush_local_tlb(0);
+    TLB_SEEN[cpu_id].store(generation, Ordering::Release);
+    true
 }

@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use crate::elf::{self, ElfError, USER_TOP};
 use crate::files::FdTable;
 use crate::syscall::{self, SyscallFrame};
-use crate::scheduler::UserMemory;
+use crate::scheduler::{UserMemory, VmaBacking};
 use crate::vmm::{self, AddressSpace};
 use crate::{boot, cpu, pit, pmm, println, scheduler, vfs};
 
@@ -68,6 +68,76 @@ fn grow_stack(aspace: &AddressSpace, address: u64) -> bool {
     };
     unsafe { core::ptr::write_bytes(boot::phys_to_virt(frame), 0, pmm::FRAME_SIZE as usize) };
     if aspace.map(page, frame, vmm::USER | vmm::WRITABLE | vmm::NO_EXECUTE).is_err() {
+        pmm::free_frame(frame);
+        return false;
+    }
+    true
+}
+
+/// Eşlenmemiş fakat VMA içinde olan kullanıcı sayfasını anonim sıfırlarla ya da dosyadan doldurur.
+pub fn handle_vma_fault(address: u64, error_code: u64) -> bool {
+    if address >= USER_TOP {
+        return false;
+    }
+    let page = address & !(pmm::FRAME_SIZE - 1);
+    let Some(aspace) = scheduler::current_aspace() else {
+        return false;
+    };
+    let memory = scheduler::current_memory();
+    let Some(vma) = memory.vma_at(page) else {
+        return false;
+    };
+    let prot = vma.prot;
+    if prot == 0 || error_code & 2 != 0 && prot & 2 == 0 || error_code & 16 != 0 && prot & 4 == 0 {
+        return false;
+    }
+    let backing: Option<VmaBacking> = vma.backing.clone();
+    let Some(frame) = pmm::alloc_frame() else {
+        return false;
+    };
+    let target = boot::phys_to_virt(frame) as *mut u8;
+    unsafe { core::ptr::write_bytes(target, 0, pmm::FRAME_SIZE as usize) };
+
+    if let Some(backing) = backing {
+        let Some(file_offset) = backing.file_offset.checked_add(page - vma.start) else {
+            pmm::free_frame(frame);
+            return false;
+        };
+        let interrupts_were_enabled = cpu::interrupts_enabled();
+        if !interrupts_were_enabled {
+            cpu::enable_interrupts();
+        }
+        let read_result = (|| {
+            let mut loaded = 0usize;
+            while loaded < pmm::FRAME_SIZE as usize {
+                let buffer = unsafe {
+                    core::slice::from_raw_parts_mut(target.add(loaded), pmm::FRAME_SIZE as usize - loaded)
+                };
+                let count = backing.resolved.fs.read(backing.resolved.inode, file_offset + loaded as u64, buffer)?;
+                if count == 0 {
+                    break;
+                }
+                loaded += count;
+            }
+            Ok::<(), vfs::Errno>(())
+        })();
+        if !interrupts_were_enabled {
+            cpu::disable_interrupts();
+        }
+        if read_result.is_err() {
+            pmm::free_frame(frame);
+            return false;
+        }
+    }
+
+    let mut flags = if prot == 0 { 0 } else { vmm::USER };
+    if prot & 2 != 0 {
+        flags |= vmm::WRITABLE;
+    }
+    if prot & 4 == 0 {
+        flags |= vmm::NO_EXECUTE;
+    }
+    if aspace.map(page, frame, flags).is_err() {
         pmm::free_frame(frame);
         return false;
     }
@@ -208,8 +278,10 @@ fn for_each_chunk(aspace: &AddressSpace, ptr: u64, len: u64, writable: bool, mut
         let (mut phys, mut flags) = match aspace.lookup(address) {
             Some(found) => found,
             None => {
-                // Çekirdeğin kullanıcı yığınının henüz eşlenmemiş kısmına yazması (örn. büyük yerel dizilere `read`)
-                if !grow_stack(aspace, address) {
+                // Sistem çağrıları kullanıcı VMA'sının ilk sayfasına kendileri dokunabilir.
+                if !handle_vma_fault(address, if writable { 2 } else { 0 })
+                    && !grow_stack(aspace, address)
+                {
                     return None;
                 }
                 aspace.lookup(address)?
@@ -385,6 +457,10 @@ pub fn handle_copy_on_write_fault(address: u64) -> bool {
     let Some(aspace) = scheduler::current_aspace() else {
         return false;
     };
+    let memory = scheduler::current_memory();
+    if memory.vma_at(address).is_some_and(|vma| vma.prot & 2 == 0) {
+        return false;
+    }
     match aspace.break_copy_on_write(address) {
         Ok(handled) => handled,
         Err(_) => {
@@ -397,25 +473,25 @@ pub fn handle_copy_on_write_fault(address: u64) -> bool {
 /// Ring 3'te oluşan bir CPU istisnası: kernel'i durdurmadan yalnızca o süreci etkiler. Süreç ilgili sinyal
 /// (SIGSEGV, SIGILL, SIGFPE...) için bir işleyici kurmuşsa sinyal bekleyen yapılıp dönülür (işleyici ring 3'e
 /// dönmeden çağrılır); aksi halde süreç sonlandırılır ve bu fonksiyon dönmez.
-pub fn user_fault(vector: u64, rip: u64, error_code: u64) {
+pub fn user_fault(vector: u64, rip: u64, error_code: u64, fault_address: u64) {
     let (signal, address) = match vector {
         0 | 16 | 19 => (8, rip),         // SIGFPE
         6 => (4, rip),                   // SIGILL
         1 | 3 => (5, rip),               // SIGTRAP
         17 => (7, rip),                  // SIGBUS
-        14 => (scheduler::SIGSEGV, cpu::read_cr2()),
+        14 => (scheduler::SIGSEGV, fault_address),
         _ => (scheduler::SIGSEGV, 0),
     };
     if scheduler::raise_fault_signal(signal, address) {
         return;
     }
-    kill_on_fault(vector, rip, error_code)
+    kill_on_fault(vector, rip, error_code, fault_address)
 }
 
-fn kill_on_fault(vector: u64, rip: u64, error_code: u64) -> ! {
+fn kill_on_fault(vector: u64, rip: u64, error_code: u64, fault_address: u64) -> ! {
     let pid = scheduler::current_id();
     if vector == 14 {
-        println!("[surec {}] sayfa hatasi adres={:#x} rip={:#x} hata={:#x}: sonlandirildi", pid, cpu::read_cr2(), rip, error_code);
+        println!("[surec {}] sayfa hatasi adres={:#x} rip={:#x} hata={:#x}: sonlandirildi", pid, fault_address, rip, error_code);
     } else {
         println!("[surec {}] istisna {} rip={:#x} hata={:#x}: sonlandirildi", pid, vector, rip, error_code);
     }

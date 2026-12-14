@@ -27,7 +27,7 @@ Bu dosya `rust-os`'u tek Büyük Çekirdek Kilitli (BKL) ve tek iş parçacıkl�
 - `schedtest.rs:64` düzeltmesi sonrası `tests/smp_race_test.py` (SMP 4 KVM, 8+ açılış) temel ölçümü ve M29/M30'dan kalan "SMP 4 neden SMP 1'den yavaş?" sorusunun ilk profil tablosu (SMP 1, 2 ve 4 açılış ile `schedstress` süreleri).
 - **Bitti ölçütü:** Ana dizinde `tests/run_all.py` 23/23 geçer, `tests/smp_race_test.py` 0 panik verir ve SMP 1/2/4 taban ölçümleri `docs/notes/m31-*.md` içine işlenir.
 
-## I1. VMA tablosu, gerçek `mprotect` ve dosya destekli `mmap` (not: `m32`, test: `tests/mmap_test.py`)
+## I1. VMA tablosu, gerçek `mprotect` ve dosya destekli `mmap`  <- BİTTİ (2026-12-14; `docs/notes/m32-vma-mprotect-mmap.md`, `tests/mmap_test.py`)
 
 - `src/scheduler.rs` (`UserMemory`) içinde yalnızca `mmap_next` ilerleten yapı yerine sıralı `Vec<Vma>` (aralık `[start, end)`, `prot`, `flags`, isteğe bağlı `file + offset`) tablosu; `sys_munmap` aralık böler ve boşalan adres aralıkları yeniden kullanılır.
 - `src/linux.rs` (`sys_mprotect`) ve `src/vmm.rs` COW etkileşiminin düzeltilmesi: COW paylaşımındaki sayfa `PROT_READ` yapılırsa yazmada COW kopyası değil `SIGSEGV` üretir; paylaşımlı sayfa `PROT_READ|PROT_WRITE` yapıldığında doğrudan `WRITABLE` açılmaz, COW durumunu korur. İzin değişikliği sonrası `smp::tlb_shootdown` ile çok çekirdek tutarlılığı sağlanır.
@@ -78,3 +78,4 @@ Bu dosya `rust-os`'u tek Büyük Çekirdek Kilitli (BKL) ve tek iş parçacıkl�
 | Madde | Tarih | Commit | Not |
 |---|---|---|---|
 | I0 | 2026-12-14 | (git log, `roadmap-4-i0`) | `third_party/` taşıma, 3 worktree temizliği, Rust `1.100.1` + `x86_64-unknown-none`, 23/23 yeşil, SMP 1/2/4 taban ölçümü, 8/8 `race-probe` temiz |
+| I1 | 2026-12-14 | (git log, `roadmap-4-i1`) | Sıralı VMA tablosu, COW uyumlu `mprotect` + `PROT_NONE`, dosya destekli `MAP_PRIVATE` demand paging, NMI TLB shootdown + `ONLINE_MASK`; 24/24 test (`smp_test` 105 -> 7 sn), 2/2 SMP 4 `race-probe` temiz |
