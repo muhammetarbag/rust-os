@@ -19,7 +19,7 @@ Bu dosya `rust-os`'u tek Büyük Çekirdek Kilitli (BKL) ve tek iş parçacıkl�
 | I6 | Çökme güvenli ext2 günlüğü (WAL), ağ TX kesmesi ve TCP SACK | `README.md`'de kayıtlı kalan depolama ve ağ eksiklerini kapatır: güç kesintisinde metadata bütünlüğü, kesmeli ağ gönderimi, SACK ve DNS TCP yedeği. |
 | I7 | Dinamik bağlama (`PT_INTERP`, `ld-musl`) ve gerçek dünya finali | `I1`-`I6`'nın tamamını tek hedefle sınar: dinamik ELF + `.so` yükleme ve gerçek bir dış program (öncelikli hedef: Dropbear SSH ile ana makineden OS'a `ssh`, alternatif: SQLite/Lua). |
 
-## I0. Depo temizliği, ortam sabitleme ve temel ölçüm (not: `m31`)
+## I0. Depo temizliği, ortam sabitleme ve temel ölçüm  <- BİTTİ (2026-12-14; `docs/notes/m31-ortam-ve-smp-olcum.md`, `docs/olcumler/rustos-m31-olcum.log`)
 
 - Kullanıcı onayıyla `main` dalına çoktan girmiş 3 eski worktree'nin (`.claude/worktrees/m0-boot`, `smp-fix`, `smp-race`) kaldırılması ve `third_party/` (`musl`, `tcc-root`, `busybox`) dizininin ana depo köküne alınması.
 - Rust toolchain ile `x86_64-unknown-none` hedefinin sabitlenmesi (`run.sh` ek ortam değişkeni hilesi olmadan tek komutla derlemeli).
@@ -77,4 +77,4 @@ Bu dosya `rust-os`'u tek Büyük Çekirdek Kilitli (BKL) ve tek iş parçacıkl�
 
 | Madde | Tarih | Commit | Not |
 |---|---|---|---|
-| | | | Henüz tamamlanan madde yok (`I0` ile başlanır) |
+| I0 | 2026-12-14 | (git log, `roadmap-4-i0`) | `third_party/` taşıma, 3 worktree temizliği, Rust `1.100.1` + `x86_64-unknown-none`, 23/23 yeşil, SMP 1/2/4 taban ölçümü, 8/8 `race-probe` temiz |

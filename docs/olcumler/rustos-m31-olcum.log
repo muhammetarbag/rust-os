@@ -1,0 +1,140 @@
+I0 SMP ölçüm serisi
+Depo: /home/muhammet/Work/Yazilim/rust-os
+Toolchain: rustc 1.100.1 (20ddd0171 2026-11-25)
+Başlangıç: 2026-12-14T10:17:39+03:00
+Parametreler: KVM=1, RACE_ROUNDS=150, 1 açılış/koşu
+
+
+=== SMP1 yoklamasız karşılaştırma | RACE_SMP=1 RACE_FEATURES=<boş> ===
+Başlangıç: 2026-12-14T10:17:39+03:00
+QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...
+tur=1 sonuc=bitti sure=0.0s schedstress bitti hata=0
+[ok]   yaris yakalanmadi
+[ok]   exit sonrasi sistem kapandi (QEMU cikis kodu 1, beklenen 1)
+
+SONUC: hepsi gecti
+Bitiş: 2026-12-14T10:17:44+03:00
+Toplam koşu süresi: 4.628 sn
+Çıkış kodu: 0
+
+=== SMP2 yoklamasız karşılaştırma | RACE_SMP=2 RACE_FEATURES=<boş> ===
+Başlangıç: 2026-12-14T10:17:44+03:00
+QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...
+tur=1 sonuc=bitti sure=53.2s schedstress bitti hata=0
+[ok]   yaris yakalanmadi
+[ok]   exit sonrasi sistem kapandi (QEMU cikis kodu 1, beklenen 1)
+
+SONUC: hepsi gecti
+Bitiş: 2026-12-14T10:18:45+03:00
+Toplam koşu süresi: 60.635 sn
+Çıkış kodu: 0
+
+=== SMP4 yoklamasız karşılaştırma | RACE_SMP=4 RACE_FEATURES=<boş> ===
+Başlangıç: 2026-12-14T10:18:45+03:00
+QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...
+tur=1 sonuc=bitti sure=58.4s schedstress bitti hata=0
+[ok]   yaris yakalanmadi
+[ok]   exit sonrasi sistem kapandi (QEMU cikis kodu 1, beklenen 1)
+
+SONUC: hepsi gecti
+Bitiş: 2026-12-14T10:19:51+03:00
+Toplam koşu süresi: 66.085 sn
+Çıkış kodu: 0
+
+=== race-probe açılış 1/8 | RACE_SMP=4 RACE_FEATURES=race-probe ===
+Başlangıç: 2026-12-14T10:19:51+03:00
+QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...
+tur=1 sonuc=bitti sure=58.4s schedstress bitti hata=0
+[ok]   yaris yakalanmadi
+[ok]   exit sonrasi sistem kapandi (QEMU cikis kodu 1, beklenen 1)
+
+SONUC: hepsi gecti
+Bitiş: 2026-12-14T10:20:59+03:00
+Toplam koşu süresi: 68.162 sn
+Çıkış kodu: 0
+
+=== race-probe açılış 2/8 | RACE_SMP=4 RACE_FEATURES=race-probe ===
+Başlangıç: 2026-12-14T10:20:59+03:00
+QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...
+tur=1 sonuc=bitti sure=62.8s schedstress bitti hata=0
+[ok]   yaris yakalanmadi
+[ok]   exit sonrasi sistem kapandi (QEMU cikis kodu 1, beklenen 1)
+
+SONUC: hepsi gecti
+Bitiş: 2026-12-14T10:22:09+03:00
+Toplam koşu süresi: 70.425 sn
+Çıkış kodu: 0
+
+=== race-probe açılış 3/8 | RACE_SMP=4 RACE_FEATURES=race-probe ===
+Başlangıç: 2026-12-14T10:22:09+03:00
+QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...
+tur=1 sonuc=bitti sure=57.2s schedstress bitti hata=0
+[ok]   yaris yakalanmadi
+[ok]   exit sonrasi sistem kapandi (QEMU cikis kodu 1, beklenen 1)
+
+SONUC: hepsi gecti
+Bitiş: 2026-12-14T10:23:15+03:00
+Toplam koşu süresi: 65.644 sn
+Çıkış kodu: 0
+
+=== race-probe açılış 4/8 | RACE_SMP=4 RACE_FEATURES=race-probe ===
+Başlangıç: 2026-12-14T10:23:15+03:00
+QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...
+tur=1 sonuc=bitti sure=56.6s schedstress bitti hata=0
+[ok]   yaris yakalanmadi
+[ok]   exit sonrasi sistem kapandi (QEMU cikis kodu 1, beklenen 1)
+
+SONUC: hepsi gecti
+Bitiş: 2026-12-14T10:24:20+03:00
+Toplam koşu süresi: 64.578 sn
+Çıkış kodu: 0
+
+=== race-probe açılış 5/8 | RACE_SMP=4 RACE_FEATURES=race-probe ===
+Başlangıç: 2026-12-14T10:24:20+03:00
+QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...
+tur=1 sonuc=bitti sure=57.3s schedstress bitti hata=0
+[ok]   yaris yakalanmadi
+[ok]   exit sonrasi sistem kapandi (QEMU cikis kodu 1, beklenen 1)
+
+SONUC: hepsi gecti
+Bitiş: 2026-12-14T10:25:25+03:00
+Toplam koşu süresi: 65.034 sn
+Çıkış kodu: 0
+
+=== race-probe açılış 6/8 | RACE_SMP=4 RACE_FEATURES=race-probe ===
+Başlangıç: 2026-12-14T10:25:25+03:00
+QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...
+tur=1 sonuc=bitti sure=57.0s schedstress bitti hata=0
+[ok]   yaris yakalanmadi
+[ok]   exit sonrasi sistem kapandi (QEMU cikis kodu 1, beklenen 1)
+
+SONUC: hepsi gecti
+Bitiş: 2026-12-14T10:26:30+03:00
+Toplam koşu süresi: 65.081 sn
+Çıkış kodu: 0
+
+=== race-probe açılış 7/8 | RACE_SMP=4 RACE_FEATURES=race-probe ===
+Başlangıç: 2026-12-14T10:26:30+03:00
+QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...
+tur=1 sonuc=bitti sure=58.7s schedstress bitti hata=0
+[ok]   yaris yakalanmadi
+[ok]   exit sonrasi sistem kapandi (QEMU cikis kodu 1, beklenen 1)
+
+SONUC: hepsi gecti
+Bitiş: 2026-12-14T10:27:36+03:00
+Toplam koşu süresi: 66.501 sn
+Çıkış kodu: 0
+
+=== race-probe açılış 8/8 | RACE_SMP=4 RACE_FEATURES=race-probe ===
+Başlangıç: 2026-12-14T10:27:36+03:00
+QEMU basliyor (derleme + acilis testleri bir iki dakika surebilir)...
+tur=1 sonuc=bitti sure=58.6s schedstress bitti hata=0
+[ok]   yaris yakalanmadi
+[ok]   exit sonrasi sistem kapandi (QEMU cikis kodu 1, beklenen 1)
+
+SONUC: hepsi gecti
+Bitiş: 2026-12-14T10:28:42+03:00
+Toplam koşu süresi: 65.963 sn
+Çıkış kodu: 0
+
+Seri bitiş: 2026-12-14T10:28:42+03:00
