@@ -14,6 +14,7 @@ mod ext2;
 mod fbcon;
 mod files;
 mod fpu;
+mod futex;
 mod gdt;
 mod heap;
 mod idt;

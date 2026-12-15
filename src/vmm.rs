@@ -92,6 +92,10 @@ pub struct AddressSpace {
 }
 
 impl AddressSpace {
+    pub fn identity(&self) -> u64 {
+        self.root
+    }
+
     /// Açılış (kernel) adres alanı.
     pub fn kernel() -> Self {
         Self {

@@ -3,8 +3,8 @@ use alloc::vec::Vec;
 
 use crate::elf::{self, ElfError, USER_TOP};
 use crate::files::FdTable;
-use crate::syscall::{self, SyscallFrame};
 use crate::scheduler::{UserMemory, VmaBacking};
+use crate::syscall::{self, SyscallFrame};
 use crate::vmm::{self, AddressSpace};
 use crate::{boot, cpu, pit, pmm, println, scheduler, vfs};
 
@@ -261,11 +261,12 @@ pub fn spawn(path: &str, args: &[&str]) -> Result<u64, SpawnError> {
     let argv = args.iter().map(|arg| (*arg).into()).collect();
     Ok(scheduler::spawn_user(
         image.aspace,
-        Some(scheduler::current_id()),
+        Some(scheduler::current_pid()),
         frame,
         FdTable::with_console(),
         scheduler::current_cwd(),
         UserMemory::with_image_maps(image.brk_start, image.segments),
+        0,
         0,
         name,
         argv,
@@ -372,6 +373,9 @@ fn copy_argv(argv_ptr: u64) -> Result<Vec<String>, i64> {
 
 /// Çağıran sürecin kopyasını oluşturur. Çocuk aynı noktadan 0 döndürerek devam eder.
 pub fn fork(frame: &SyscallFrame) -> i64 {
+    if scheduler::current_thread_count() > 1 {
+        return syscall::EAGAIN;
+    }
     let Some(parent_aspace) = scheduler::current_aspace() else {
         return syscall::EINVAL;
     };
@@ -383,11 +387,12 @@ pub fn fork(frame: &SyscallFrame) -> i64 {
     let (name, argv) = scheduler::current_process_metadata();
     scheduler::spawn_user(
         child_aspace,
-        Some(scheduler::current_id()),
+        Some(scheduler::current_pid()),
         child_frame,
         scheduler::current_fds(),
         scheduler::current_cwd(),
         scheduler::current_memory(),
+        scheduler::current_fs_base(),
         scheduler::current_pgid(),
         name,
         argv,
@@ -398,6 +403,10 @@ pub fn fork(frame: &SyscallFrame) -> i64 {
 /// argüman olarak yalnızca yol verilir. Başarılıysa `frame` yeni programın başlangıcına
 /// yönlendirilir; açık dosya tanımlayıcıları ve çalışma dizini korunur.
 pub fn exec(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64) -> i64 {
+    if scheduler::current_thread_count() > 1 || scheduler::current_id() != scheduler::current_pid()
+    {
+        return syscall::EINVAL;
+    }
     let Some(path) = copy_cstr_from_user(path_ptr) else {
         return syscall::EFAULT;
     };
@@ -425,15 +434,82 @@ pub fn exec(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64) -> i64 {
     if let Some(old) = scheduler::replace_aspace(image.aspace) {
         old.destroy();
     }
-    scheduler::set_process_metadata(
-        args.first().cloned().unwrap_or_else(|| path.clone()),
-        args,
-    );
+    scheduler::set_process_metadata(args.first().cloned().unwrap_or_else(|| path.clone()), args);
     scheduler::set_memory(UserMemory::with_image_maps(image.brk_start, image.segments));
     scheduler::reset_signals_on_exec();
+    scheduler::set_current_fs_base(0);
     syscall::write_fs_base(0);
     *frame = SyscallFrame::user_start(image.entry, image.stack_pointer);
     0
+}
+
+pub fn clone_thread(
+    frame: &SyscallFrame,
+    flags: u64,
+    stack: u64,
+    parent_tid: u64,
+    child_tid: u64,
+    tls: u64,
+) -> i64 {
+    const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_FS: u64 = 0x0000_0200;
+    const CLONE_FILES: u64 = 0x0000_0400;
+    const CLONE_SIGHAND: u64 = 0x0000_0800;
+    const CLONE_THREAD: u64 = 0x0001_0000;
+    const CLONE_SYSVSEM: u64 = 0x0004_0000;
+    const CLONE_SETTLS: u64 = 0x0008_0000;
+    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const CLONE_DETACHED: u64 = 0x0040_0000;
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+    const REQUIRED: u64 = CLONE_VM | CLONE_SIGHAND | CLONE_THREAD;
+    const ALLOWED: u64 = REQUIRED
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SYSVSEM
+        | CLONE_SETTLS
+        | CLONE_PARENT_SETTID
+        | CLONE_CHILD_CLEARTID
+        | CLONE_DETACHED
+        | CLONE_CHILD_SETTID;
+
+    if flags & !ALLOWED != 0
+        || flags & REQUIRED != REQUIRED
+        || flags & 0xff != 0
+        || stack == 0
+        || stack >= USER_TOP
+        || (flags & CLONE_SETTLS != 0 && tls >= USER_TOP)
+    {
+        return syscall::EINVAL;
+    }
+
+    let fs_base = if flags & CLONE_SETTLS != 0 {
+        tls
+    } else {
+        scheduler::current_fs_base()
+    };
+    let clear_tid = (flags & CLONE_CHILD_CLEARTID != 0).then_some(child_tid);
+    let Some(tid) = scheduler::spawn_user_thread(
+        *frame,
+        stack,
+        fs_base,
+        clear_tid,
+        flags & CLONE_FILES != 0,
+        flags & CLONE_FS != 0,
+    ) else {
+        return syscall::EINVAL;
+    };
+    let tid_bytes = (tid as u32).to_le_bytes();
+    if flags & CLONE_PARENT_SETTID != 0 && copy_to_user(parent_tid, &tid_bytes).is_none() {
+        scheduler::cancel_user_thread(tid);
+        return syscall::EFAULT;
+    }
+    if flags & CLONE_CHILD_SETTID != 0 && copy_to_user(child_tid, &tid_bytes).is_none() {
+        scheduler::cancel_user_thread(tid);
+        return syscall::EFAULT;
+    }
+    scheduler::ready_user_thread(tid);
+    tid as i64
 }
 
 /// Linux `wait4(pid, status, 0)` benzeri: `pid <= 0` ise herhangi bir çocuk. Bittiğinde çocuğun

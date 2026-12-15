@@ -48,7 +48,7 @@ Bu dosya `rust-os`'u tek Büyük Çekirdek Kilitli (BKL) ve tek iş parçacıkl�
 - `src/poll.rs` ve `src/linux.rs`: `epoll_create1` (291), `epoll_ctl` (233), `epoll_wait` (232), `epoll_pwait` (281); seviye tetiklemeli ve kenar tetiklemeli (`EPOLLET`) kip.
 - **Bitti ölçütü:** `tests/ipc_proc_test.py` `busybox ps` ve `/proc/*` çıktılarını, `AF_UNIX` + `socketpair` çift yönlü akış ve `EOF`/`EPIPE` davranışını, `epoll` (boru + `AF_UNIX` + TCP, `EPOLLET` dahil) olay bildirimini doğrular.
 
-## I4. POSIX iş parçacıkları (`clone`), `Task`-başına TLS ve `futex` (not: `m35`, test: `tests/pthread_test.py`)
+## I4. POSIX iş parçacıkları (`clone`), `Task`-başına TLS ve `futex` <- BİTTİ (2026-12-15; `docs/notes/m35-pthread-futex.md`, `tests/pthread_test.py`)
 
 - `src/scheduler.rs`: `fs_base` alanını `UserMemory` içinden `Task` üzerine taşı (her iş parçacığının kendi TLS tabanı olsun); `AddressSpace`, `UserMemory` ve `FdTable` nesnelerini `Arc<Mutex<...>>` (veya paylaşımlı sarmalayıcı) ile iş parçacıkları arasında paylaşılabilir yap; `tgid` (süreç kimliği) ile `tid` (görev kimliği) ayrımı (`getpid` ve `gettid`, `exit` ve `exit_group`).
 - `src/linux.rs`: `clone` (56) için `CLONE_VM | CLONE_THREAD | CLONE_FILES | CLONE_SIGHAND | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID`; `set_tid_address` (218) çıkışta `clear_child_tid` sıfırlaması ve `futex` uyandırması; `futex` (202: `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_PRIVATE_FLAG`, zaman aşımı).
@@ -81,3 +81,4 @@ Bu dosya `rust-os`'u tek Büyük Çekirdek Kilitli (BKL) ve tek iş parçacıkl�
 | I1 | 2026-12-14 | (git log, `roadmap-4-i1`) | Sıralı VMA tablosu, COW uyumlu `mprotect` + `PROT_NONE`, dosya destekli `MAP_PRIVATE` demand paging, NMI TLB shootdown + `ONLINE_MASK`; 24/24 test (`smp_test` 105 -> 7 sn), 2/2 SMP 4 `race-probe` temiz |
 | I2 | 2026-12-14 | (git log, `roadmap-4-i2`) | 36 bayt `Termios` ABI, canonical/raw kip + `VMIN`/`VTIME`, `O_NONBLOCK`, 16 renk ANSI/VT100 + imleçli `fbcon`, `/dev/ptmx` + `/dev/pts/N` + `/dev/tty` PTY, BusyBox `vi`/`stty`; 25/25 test, 2/2 SMP 4 `race-probe` temiz |
 | I3 | 2026-12-14 | (commit yapılmadı; `roadmap-4-i3` çalışma ağacı) | `/proc` süreç ve sistem bilgileri, BusyBox `ps`, AF_UNIX stream/datagram/socketpair, epoll LT/ET/ONESHOT; 26/26 test, I3 kabul testi ve negatif EPOLLET deneyi doğrulandı, 2/2 SMP 4 `race-probe` temiz |
+| I4 | 2026-12-15 | (commit yapılmadı; `roadmap-4-i4` çalışma ağacı) | `clone` ile pthread, Task-başına TLS, `tgid`/`tid`, paylaşılan süreç durumu, futex WAIT/WAKE/REQUEUE; 27/27 test, iki negatif deney beklenen şekilde düştü, 2/2 SMP 4 `race-probe` temiz |

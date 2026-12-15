@@ -60,6 +60,29 @@ unsafe extern "C" {
     fn task_trampoline();
 }
 
+pub fn current_parent_pid() -> u64 {
+    let cpu_id = smp::current_cpu_id();
+    let scheduler = SCHEDULER.lock();
+    let tgid = scheduler.tasks[scheduler.current_index(cpu_id)].tgid;
+    scheduler
+        .tasks
+        .iter()
+        .find(|task| task.id == tgid)
+        .and_then(|task| task.parent)
+        .filter(|parent| *parent != BOOT_TASK_ID)
+        .unwrap_or(1)
+}
+
+pub fn current_thread_count() -> usize {
+    let tgid = current_pid();
+    SCHEDULER
+        .lock()
+        .tasks
+        .iter()
+        .filter(|task| task.tgid == tgid && !matches!(task.state, State::Dead | State::Zombie(_)))
+        .count()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Running(usize),
@@ -74,8 +97,17 @@ enum State {
     Dead,
 }
 
+pub fn cancel_user_thread(tid: u64) {
+    let mut scheduler = SCHEDULER.lock();
+    if let Some(task) = scheduler.tasks.iter_mut().find(|task| task.id == tid) {
+        task.clear_child_tid = None;
+        task.state = State::Dead;
+    }
+}
+
 struct Task {
     id: u64,
+    tgid: u64,
     name: String,
     argv: Vec<String>,
     start_ticks: u64,
@@ -88,17 +120,21 @@ struct Task {
     _kernel_stack: Option<KernelStack>,
     aspace: Option<AddressSpace>,
     parent: Option<u64>,
+    exiting: bool,
     idle: bool,
     pinned_cpu: Option<usize>,
     bkl_depth: u32,
-    fds: FdTable,
-    cwd: String,
-    memory: UserMemory,
+    fds: Arc<SpinLock<FdTable>>,
+    cwd: Arc<SpinLock<String>>,
+    memory: Arc<SpinLock<UserMemory>>,
+    fs_base: u64,
+    clear_child_tid: Option<u64>,
     fpu: Box<FpuState>,
     /// Süreç grubu (0 = henüz atanmadı; `add` görevin kendi kimliğini verir).
     pgid: u64,
     /// Bekleyen sinyaller, maske, işleyiciler, alarm.
     sig: SignalState,
+    actions: Arc<SpinLock<[SigAction; MAX_SIGNAL as usize + 1]>>,
 }
 
 #[derive(Clone)]
@@ -156,7 +192,6 @@ pub struct SigAction {
 pub struct SignalState {
     pending: u64,
     blocked: u64,
-    actions: [SigAction; MAX_SIGNAL as usize + 1],
     /// Son hata sinyalinin adresi (`siginfo.si_addr`).
     fault_addr: u64,
     /// `alarm`/`setitimer`: SIGALRM'in geleceği vuruş ve (varsa) yinelenme aralığı (vuruş).
@@ -174,7 +209,6 @@ impl SignalState {
         Self {
             pending: 0,
             blocked: 0,
-            actions: [SigAction::default(); MAX_SIGNAL as usize + 1],
             fault_addr: 0,
             alarm_at: None,
             alarm_interval: 0,
@@ -254,14 +288,13 @@ impl Vma {
     }
 }
 
-/// Sürecin kullanıcı belleği üstverisi: `brk`, mmap VMA'ları ve `arch_prctl` FS tabanı.
+/// Sürecin kullanıcı belleği üstverisi: `brk` ve mmap VMA'ları.
 #[derive(Clone)]
 pub struct UserMemory {
     pub brk_start: u64,
     pub brk: u64,
     pub vmas: Vec<Vma>,
     pub image_maps: Vec<crate::elf::Segment>,
-    pub fs_base: u64,
 }
 
 impl UserMemory {
@@ -273,7 +306,6 @@ impl UserMemory {
             brk: brk_start,
             vmas: Vec::new(),
             image_maps: Vec::new(),
-            fs_base: 0,
         }
     }
 
@@ -283,7 +315,6 @@ impl UserMemory {
             brk: brk_start,
             vmas: Vec::new(),
             image_maps,
-            fs_base: 0,
         }
     }
 
@@ -407,6 +438,48 @@ impl Scheduler {
     /// Ölü görevleri (şu an herhangi bir CPU'da koşanlar hariç) listeden çıkarır; yığınları serbest kalır.
     fn reap(&mut self) {
         let currents = self.current;
+        let finished_groups: Vec<u64> = self
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.id == task.tgid
+                    && task.aspace.is_some()
+                    && matches!(task.state, State::Dead | State::Zombie(_))
+                    && self
+                        .tasks
+                        .iter()
+                        .filter(|member| member.tgid == task.tgid)
+                        .all(|member| {
+                            matches!(member.state, State::Dead | State::Zombie(_))
+                                && member.on_cpu.is_none()
+                                && !currents.contains(&member.id)
+                        })
+            })
+            .map(|task| task.tgid)
+            .collect();
+        for tgid in finished_groups {
+            if let Some(leader) = self.tasks.iter_mut().find(|task| task.id == tgid)
+                && let Some(aspace) = leader.aspace.take()
+            {
+                aspace.destroy();
+            }
+        }
+        let retained_leaders: Vec<u64> = self
+            .tasks
+            .iter()
+            .filter(|task| {
+                task.id == task.tgid
+                    && task.aspace.is_some()
+                    && self.tasks.iter().any(|member| {
+                        member.tgid == task.tgid
+                            && member.id != task.id
+                            && (!matches!(member.state, State::Dead | State::Zombie(_))
+                                || member.on_cpu.is_some()
+                                || currents.contains(&member.id))
+                    })
+            })
+            .map(|task| task.id)
+            .collect();
         #[cfg(feature = "race-probe")]
         for task in self.tasks.iter() {
             let rsp = unsafe { (&raw const task.rsp).read_volatile() };
@@ -420,7 +493,10 @@ impl Scheduler {
         // `on_cpu` olan ölü görevin `rsp`'si henüz kaydedilmemiş olabilir: yığını (ve kutuyu)
         // serbest bırakırsak `switch_context` serbest belleğe yazar.
         self.tasks.retain(|task| {
-            task.state != State::Dead || currents.contains(&task.id) || task.on_cpu.is_some()
+            if task.state != State::Dead || currents.contains(&task.id) || task.on_cpu.is_some() {
+                return true;
+            }
+            task.id == task.tgid && retained_leaders.contains(&task.id)
         });
     }
 
@@ -446,6 +522,9 @@ impl Scheduler {
         let id = self.next_id;
         self.next_id += 1;
         task.id = id;
+        if task.tgid == 0 {
+            task.tgid = id;
+        }
         if task.pgid == 0 {
             task.pgid = id;
         }
@@ -468,6 +547,7 @@ pub fn init() {
         scheduler.tasks.reserve(TASKS_RESERVED);
         scheduler.tasks.push(Box::new(Task {
             id: BOOT_TASK_ID,
+            tgid: BOOT_TASK_ID,
             name: String::from("kernel"),
             argv: Vec::new(),
             start_ticks: pit::ticks(),
@@ -478,15 +558,21 @@ pub fn init() {
             _kernel_stack: None,
             aspace: None,
             parent: None,
+            exiting: false,
             idle: false,
             pinned_cpu: Some(0),
             bkl_depth: 1,
-            fds: FdTable::with_console(),
-            cwd: String::from("/"),
-            memory: UserMemory::new(0),
+            fds: Arc::new(SpinLock::new(FdTable::with_console())),
+            cwd: Arc::new(SpinLock::new(String::from("/"))),
+            memory: Arc::new(SpinLock::new(UserMemory::new(0))),
+            fs_base: 0,
+            clear_child_tid: None,
             fpu: FpuState::new_default(),
             pgid: BOOT_TASK_ID,
             sig: SignalState::new(),
+            actions: Arc::new(SpinLock::new(
+                [SigAction::default(); MAX_SIGNAL as usize + 1],
+            )),
         }));
     }
     spawn_thread(idle_loop, true, Some(0));
@@ -499,6 +585,7 @@ pub fn init_ap(cpu_id: usize) {
     let mut scheduler = SCHEDULER.lock();
     let idle_id = scheduler.add(Task {
         id: 0,
+        tgid: 0,
         name: String::from("idle"),
         argv: Vec::new(),
         start_ticks: pit::ticks(),
@@ -509,15 +596,21 @@ pub fn init_ap(cpu_id: usize) {
         _kernel_stack: Some(stack),
         aspace: None,
         parent: None,
+        exiting: false,
         idle: true,
         pinned_cpu: Some(cpu_id),
         bkl_depth: 0,
-        fds: FdTable::new(),
-        cwd: String::from("/"),
-        memory: UserMemory::new(0),
+        fds: Arc::new(SpinLock::new(FdTable::new())),
+        cwd: Arc::new(SpinLock::new(String::from("/"))),
+        memory: Arc::new(SpinLock::new(UserMemory::new(0))),
+        fs_base: 0,
+        clear_child_tid: None,
         fpu: FpuState::new_default(),
         pgid: 0,
         sig: SignalState::new(),
+        actions: Arc::new(SpinLock::new(
+            [SigAction::default(); MAX_SIGNAL as usize + 1],
+        )),
     });
     scheduler.current[cpu_id] = idle_id;
     drop(scheduler);
@@ -561,6 +654,7 @@ fn spawn_thread(entry: fn(), idle: bool, pinned_cpu: Option<usize>) -> u64 {
 
     let id = SCHEDULER.lock().add(Task {
         id: 0,
+        tgid: 0,
         name: String::from("kernel"),
         argv: Vec::new(),
         start_ticks: pit::ticks(),
@@ -571,15 +665,21 @@ fn spawn_thread(entry: fn(), idle: bool, pinned_cpu: Option<usize>) -> u64 {
         _kernel_stack: Some(stack),
         aspace: None,
         parent: None,
+        exiting: false,
         idle,
         pinned_cpu,
         bkl_depth: 0,
-        fds: FdTable::new(),
-        cwd: String::from("/"),
-        memory: UserMemory::new(0),
+        fds: Arc::new(SpinLock::new(FdTable::new())),
+        cwd: Arc::new(SpinLock::new(String::from("/"))),
+        memory: Arc::new(SpinLock::new(UserMemory::new(0))),
+        fs_base: 0,
+        clear_child_tid: None,
         fpu: FpuState::new_default(),
         pgid: 0,
         sig: SignalState::new(),
+        actions: Arc::new(SpinLock::new(
+            [SigAction::default(); MAX_SIGNAL as usize + 1],
+        )),
     });
     crate::lapic::send_resched_ipi();
     id
@@ -595,6 +695,7 @@ pub fn spawn_user(
     fds: FdTable,
     cwd: String,
     memory: UserMemory,
+    fs_base: u64,
     pgid: u64,
     name: String,
     argv: Vec<String>,
@@ -620,8 +721,19 @@ pub fn spawn_user(
     let sig = parent
         .and_then(|parent| scheduler.tasks.iter().find(|task| task.id == parent))
         .map_or_else(SignalState::new, |task| task.sig.fork_copy());
+    let actions = parent
+        .and_then(|parent| scheduler.tasks.iter().find(|task| task.id == parent))
+        .map_or_else(
+            || {
+                Arc::new(SpinLock::new(
+                    [SigAction::default(); MAX_SIGNAL as usize + 1],
+                ))
+            },
+            |task| Arc::new(SpinLock::new(*task.actions.lock())),
+        );
     let id = scheduler.add(Task {
         id: 0,
+        tgid: 0,
         name,
         argv,
         start_ticks: pit::ticks(),
@@ -632,32 +744,160 @@ pub fn spawn_user(
         _kernel_stack: Some(stack),
         aspace: Some(aspace),
         parent,
+        exiting: false,
         idle: false,
         pinned_cpu: None,
         bkl_depth: 1,
-        fds,
-        cwd,
-        memory,
+        fds: Arc::new(SpinLock::new(fds)),
+        cwd: Arc::new(SpinLock::new(cwd)),
+        memory: Arc::new(SpinLock::new(memory)),
+        fs_base,
+        clear_child_tid: None,
         fpu: FpuState::new_default(),
         pgid,
         sig,
+        actions,
     });
     drop(scheduler);
     crate::lapic::send_resched_ipi();
     id
 }
 
+pub fn spawn_user_thread(
+    frame: SyscallFrame,
+    user_stack: u64,
+    fs_base: u64,
+    clear_child_tid: Option<u64>,
+    share_files: bool,
+    share_fs: bool,
+) -> Option<u64> {
+    let (stack, top) = alloc_stack();
+    let frame_address = top - size_of::<SyscallFrame>() as u64;
+    let rsp = frame_address - 7 * 8;
+    let switch_frame = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        syscall::user_start as *const () as usize as u64,
+    ];
+    let mut child_frame = frame;
+    child_frame.rax = 0;
+    child_frame.user_rsp = user_stack;
+    unsafe {
+        core::ptr::write(frame_address as *mut SyscallFrame, child_frame);
+        core::ptr::copy_nonoverlapping(switch_frame.as_ptr(), rsp as *mut u64, switch_frame.len());
+    }
+
+    let cpu_id = smp::current_cpu_id();
+    let mut scheduler = SCHEDULER.lock();
+    let parent_index = scheduler.current_index(cpu_id);
+    let tgid = scheduler.tasks[parent_index].tgid;
+    if scheduler
+        .tasks
+        .iter()
+        .find(|task| task.id == tgid)
+        .is_none_or(|leader| leader.exiting)
+    {
+        return None;
+    }
+    let parent = &scheduler.tasks[parent_index];
+    let fds = if share_files {
+        Arc::clone(&parent.fds)
+    } else {
+        Arc::new(SpinLock::new(parent.fds.lock().clone()))
+    };
+    let cwd = if share_fs {
+        Arc::clone(&parent.cwd)
+    } else {
+        Arc::new(SpinLock::new(parent.cwd.lock().clone()))
+    };
+    let task = Task {
+        id: 0,
+        tgid,
+        name: parent.name.clone(),
+        argv: parent.argv.clone(),
+        start_ticks: pit::ticks(),
+        state: State::Blocked,
+        rsp,
+        on_cpu: None,
+        kernel_stack_top: top,
+        _kernel_stack: Some(stack),
+        aspace: None,
+        parent: None,
+        exiting: false,
+        idle: false,
+        pinned_cpu: None,
+        bkl_depth: 1,
+        fds,
+        cwd,
+        memory: Arc::clone(&parent.memory),
+        fs_base,
+        clear_child_tid: clear_child_tid.filter(|address| *address != 0),
+        fpu: FpuState::new_default(),
+        pgid: parent.pgid,
+        sig: SignalState::new(),
+        actions: Arc::clone(&parent.actions),
+    };
+    let id = scheduler.add(task);
+    drop(scheduler);
+    Some(id)
+}
+
+pub fn ready_user_thread(tid: u64) {
+    let mut scheduler = SCHEDULER.lock();
+    if let Some(task) = scheduler.tasks.iter_mut().find(|task| task.id == tid)
+        && task.state == State::Blocked
+    {
+        task.state = State::Ready;
+    }
+    drop(scheduler);
+    crate::lapic::send_resched_ipi();
+}
+
+pub fn prepare_current_block(timeout_ticks: Option<u64>) {
+    debug_assert!(!cpu::interrupts_enabled());
+    let cpu_id = smp::current_cpu_id();
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.current_index(cpu_id);
+    scheduler.tasks[index].state = timeout_ticks.map_or(State::Blocked, |ticks| {
+        State::Sleeping(pit::ticks().saturating_add(ticks))
+    });
+}
+
+pub fn reschedule_current() {
+    debug_assert!(!cpu::interrupts_enabled());
+    schedule();
+}
+
+pub fn yield_current() {
+    let interrupts_were_enabled = cpu::interrupts_enabled();
+    cpu::disable_interrupts();
+    schedule();
+    if interrupts_were_enabled {
+        cpu::enable_interrupts();
+    }
+}
+
 pub fn current_process_metadata() -> (String, Vec<String>) {
     let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
-    let task = &scheduler.tasks[scheduler.current_index(cpu_id)];
+    let tgid = scheduler.tasks[scheduler.current_index(cpu_id)].tgid;
+    let task = scheduler
+        .tasks
+        .iter()
+        .find(|task| task.id == tgid)
+        .expect("surec lideri bulunamadi");
     (task.name.clone(), task.argv.clone())
 }
 
 pub fn set_process_metadata(name: String, argv: Vec<String>) {
     let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.current_index(cpu_id);
+    let tgid = scheduler.tasks[scheduler.current_index(cpu_id)].tgid;
+    let index = scheduler.index_of(tgid);
     scheduler.tasks[index].name = name;
     scheduler.tasks[index].argv = argv;
 }
@@ -668,26 +908,35 @@ pub fn task_snapshot() -> Vec<TaskSnapshot> {
         .tasks
         .iter()
         .filter(|task| task.aspace.is_some() && task.state != State::Dead)
-        .map(|task| TaskSnapshot {
-            id: task.id,
-            parent: task.parent,
-            pgid: task.pgid,
-            state: match task.state {
-                State::Running(_) => "R",
-                State::Ready => "R",
-                State::Sleeping(_) | State::Blocked => "S",
-                State::Stopped => "T",
-                State::Zombie(_) => "Z",
-                State::Dead => "X",
-            },
-            name: task.name.clone(),
-            argv: task.argv.clone(),
-            start_ticks: task.start_ticks,
-            brk_start: task.memory.brk_start,
-            brk: task.memory.brk,
-            vmas: task.memory.vmas.clone(),
-            image_maps: task.memory.image_maps.clone(),
-            fd_count: task.fds.len(),
+        .map(|task| {
+            let memory = task.memory.lock();
+            let brk_start = memory.brk_start;
+            let brk = memory.brk;
+            let vmas = memory.vmas.clone();
+            let image_maps = memory.image_maps.clone();
+            drop(memory);
+            let fd_count = task.fds.lock().len();
+            TaskSnapshot {
+                id: task.id,
+                parent: task.parent,
+                pgid: task.pgid,
+                state: match task.state {
+                    State::Running(_) => "R",
+                    State::Ready => "R",
+                    State::Sleeping(_) | State::Blocked => "S",
+                    State::Stopped => "T",
+                    State::Zombie(_) => "Z",
+                    State::Dead => "X",
+                },
+                name: task.name.clone(),
+                argv: task.argv.clone(),
+                start_ticks: task.start_ticks,
+                brk_start,
+                brk,
+                vmas,
+                image_maps,
+                fd_count,
+            }
         })
         .collect()
 }
@@ -724,55 +973,120 @@ pub fn exit() -> ! {
     unreachable!("olu gorev tekrar calisti");
 }
 
+pub fn exit_thread(code: i32) -> ! {
+    cpu::disable_interrupts();
+    let cpu_id = smp::current_cpu_id();
+    let (tid, clear_tid, last_thread) = {
+        let mut scheduler = SCHEDULER.lock();
+        let index = scheduler.current_index(cpu_id);
+        let tid = scheduler.tasks[index].id;
+        let tgid = scheduler.tasks[index].tgid;
+        let clear_tid = scheduler.tasks[index].clear_child_tid.take();
+        scheduler.tasks[index].state = State::Dead;
+        let last_thread = !scheduler.tasks.iter().any(|task| {
+            task.tgid == tgid
+                && task.id != tid
+                && !matches!(task.state, State::Dead | State::Zombie(_))
+        });
+        if last_thread && let Some(leader) = scheduler.tasks.iter_mut().find(|task| task.id == tgid)
+        {
+            leader.exiting = true;
+        }
+        (tid, clear_tid, last_thread)
+    };
+    crate::futex::remove_waiter(tid);
+    if let Some(address) = clear_tid {
+        clear_child_tid(address);
+    }
+    if last_thread {
+        exit_process(code);
+    }
+    schedule();
+    unreachable!("cikan is parcacigi tekrar calisti");
+}
+
 /// Kullanıcı sürecinin sonu: adres alanını serbest bırakır, çocuklarını sahipsiz bırakır,
 /// çıkış kodunu ebeveyn için saklar ve ebeveyni uyandırır.
 pub fn exit_process(code: i32) -> ! {
     cpu::disable_interrupts();
     let cpu_id = smp::current_cpu_id();
-    // Açık dosyaları kilit dışında bırakıyoruz: bir nesnenin son referansı düşerken
-    // (ör. boru ucu) başka görevleri uyandırması gerekebilir.
-    let open_files = {
-        let mut scheduler = SCHEDULER.lock();
-        let index = scheduler.current_index(cpu_id);
-        core::mem::take(&mut scheduler.tasks[index].fds)
-    };
-    drop(open_files);
-    {
+    let (exit_tids, clear_tids, open_files, aspace) = {
         let mut scheduler = SCHEDULER.lock();
         let me = scheduler.current[cpu_id];
-        let index = scheduler.current_index(cpu_id);
-
-        // Kendi adres alanımızı yok etmeden önce kernel adres alanına geçmeliyiz.
-        let aspace = scheduler.tasks[index].aspace.take();
-        AddressSpace::kernel().activate();
-        if let Some(aspace) = aspace {
-            aspace.destroy();
-        }
-
+        let tgid = scheduler.tasks[scheduler.current_index(cpu_id)].tgid;
+        let leader_index = scheduler.index_of(tgid);
+        scheduler.tasks[leader_index].exiting = true;
+        let clear_tids: Vec<u64> = scheduler
+            .tasks
+            .iter_mut()
+            .filter(|task| task.tgid == tgid)
+            .filter_map(|task| task.clear_child_tid.take())
+            .collect();
+        let exit_tids: Vec<u64> = scheduler
+            .tasks
+            .iter()
+            .filter(|task| task.tgid == tgid)
+            .map(|task| task.id)
+            .collect();
+        let open_files = core::mem::take(&mut *scheduler.tasks[leader_index].fds.lock());
         for task in scheduler.tasks.iter_mut() {
-            if task.parent == Some(me) {
+            if task.parent == Some(tgid) {
                 task.parent = None;
                 if matches!(task.state, State::Zombie(_)) {
                     task.state = State::Dead;
                 }
             }
         }
-
-        match scheduler.tasks[index].parent {
-            Some(parent) => {
-                scheduler.tasks[index].state = State::Zombie(code);
-                let parent_index = scheduler.index_of(parent);
-                if scheduler.tasks[parent_index].state == State::Blocked {
-                    scheduler.tasks[parent_index].state = State::Ready;
-                    crate::lapic::send_resched_ipi();
-                }
-                deliver(&mut scheduler.tasks[parent_index], SIGCHLD);
-            }
-            None => scheduler.tasks[index].state = State::Dead,
+        let parent = scheduler.tasks[leader_index].parent;
+        for task in scheduler.tasks.iter_mut().filter(|task| task.tgid == tgid) {
+            task.state = if task.id == tgid && parent.is_some() {
+                State::Zombie(code)
+            } else {
+                State::Dead
+            };
         }
+        if let Some(parent) = parent
+            && let Some(parent_index) = scheduler.tasks.iter().position(|task| task.id == parent)
+        {
+            if scheduler.tasks[parent_index].state == State::Blocked {
+                scheduler.tasks[parent_index].state = State::Ready;
+                crate::lapic::send_resched_ipi();
+            }
+            deliver(&mut scheduler.tasks[parent_index], SIGCHLD);
+        }
+        let current_ids = scheduler.current;
+        let can_destroy = scheduler
+            .tasks
+            .iter()
+            .filter(|task| task.tgid == tgid)
+            .all(|task| {
+                task.id == me || (task.on_cpu.is_none() && !current_ids.contains(&task.id))
+            });
+        let aspace = if can_destroy {
+            scheduler.tasks[leader_index].aspace.take()
+        } else {
+            None
+        };
+        (exit_tids, clear_tids, open_files, aspace)
+    };
+    for tid in exit_tids {
+        crate::futex::remove_waiter(tid);
+    }
+    for address in clear_tids {
+        clear_child_tid(address);
+    }
+    drop(open_files);
+    if let Some(aspace) = aspace {
+        AddressSpace::kernel().activate();
+        aspace.destroy();
     }
     schedule();
     unreachable!("sonlanan surec tekrar calisti");
+}
+
+fn clear_child_tid(address: u64) {
+    let _ = crate::process::copy_to_user(address, &0u32.to_le_bytes());
+    crate::futex::wake_address(address, 1);
 }
 
 /// Bir çocuk sürecin bitmesini bekler. `target` verilmezse herhangi bir çocuk olur.
@@ -804,7 +1118,7 @@ fn wait_inner(
     block: bool,
     untraced: bool,
 ) -> Result<Option<(u64, ChildEvent)>, WaitError> {
-    let me = current_id();
+    let me = current_pid();
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::disable_interrupts();
     let result = loop {
@@ -814,7 +1128,10 @@ fn wait_inner(
             let mut finished = None;
             let mut stopped = None;
             for (index, task) in scheduler.tasks.iter().enumerate() {
-                if task.parent == Some(me) && target.is_none_or(|pid| pid == task.id) {
+                if task.id == task.tgid
+                    && task.parent == Some(me)
+                    && target.is_none_or(|pid| pid == task.tgid)
+                {
                     has_child = true;
                     if let State::Zombie(code) = task.state {
                         finished = Some((index, code));
@@ -954,6 +1271,32 @@ pub fn current_id() -> u64 {
     SCHEDULER.lock().current[cpu_id]
 }
 
+pub fn current_fs_base() -> u64 {
+    let cpu_id = smp::current_cpu_id();
+    let scheduler = SCHEDULER.lock();
+    scheduler.tasks[scheduler.current_index(cpu_id)].fs_base
+}
+
+pub fn set_current_fs_base(fs_base: u64) {
+    let cpu_id = smp::current_cpu_id();
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.current_index(cpu_id);
+    scheduler.tasks[index].fs_base = fs_base;
+}
+
+pub fn current_pid() -> u64 {
+    let cpu_id = smp::current_cpu_id();
+    let scheduler = SCHEDULER.lock();
+    scheduler.tasks[scheduler.current_index(cpu_id)].tgid
+}
+
+pub fn set_clear_child_tid(address: u64) {
+    let cpu_id = smp::current_cpu_id();
+    let mut scheduler = SCHEDULER.lock();
+    let index = scheduler.current_index(cpu_id);
+    scheduler.tasks[index].clear_child_tid = (address != 0).then_some(address);
+}
+
 pub fn current_pgid() -> u64 {
     let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
@@ -965,7 +1308,7 @@ pub fn pgid(pid: u64) -> Result<u64, Errno> {
     let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
     let target = if pid == 0 {
-        scheduler.current[cpu_id]
+        scheduler.tasks[scheduler.current_index(cpu_id)].tgid
     } else {
         pid
     };
@@ -981,7 +1324,7 @@ pub fn pgid(pid: u64) -> Result<u64, Errno> {
 pub fn set_pgid(pid: u64, pgid: u64) -> Result<(), Errno> {
     let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let me = scheduler.current[cpu_id];
+    let me = scheduler.tasks[scheduler.current_index(cpu_id)].tgid;
     let target = if pid == 0 { me } else { pid };
     let Some(index) = scheduler
         .tasks
@@ -1011,7 +1354,7 @@ fn deliver(task: &mut Task, signal: i32) {
     if STOP_SIGNALS & signal_bit(signal) != 0 {
         task.sig.pending &= !signal_bit(SIGCONT);
     }
-    let handler = task.sig.actions[signal as usize].handler;
+    let handler = task.actions.lock()[signal as usize].handler;
     let ignored = signal != SIGKILL
         && signal != SIGSTOP
         && (handler == SIG_IGN || (handler == SIG_DFL && default_ignored(signal)));
@@ -1043,6 +1386,32 @@ pub fn send_signal(pid: u64, signal: i32) -> Result<(), Errno> {
     };
     if signal != 0 {
         deliver(task, signal);
+    }
+    Ok(())
+}
+
+pub fn send_thread_signal(tgid: Option<u64>, tid: u64, signal: i32) -> Result<(), Errno> {
+    if !(0..=MAX_SIGNAL).contains(&signal) {
+        return Err(EINVAL);
+    }
+    let mut scheduler = SCHEDULER.lock();
+    let Some(index) = scheduler.tasks.iter().position(|task| {
+        task.id == tid
+            && tgid.is_none_or(|expected| task.tgid == expected)
+            && !matches!(task.state, State::Dead | State::Zombie(_))
+    }) else {
+        return Err(ESRCH);
+    };
+    let process_id = scheduler.tasks[index].tgid;
+    if !scheduler
+        .tasks
+        .iter()
+        .any(|task| task.id == process_id && task.aspace.is_some())
+    {
+        return Err(ESRCH);
+    }
+    if signal != 0 {
+        deliver(&mut scheduler.tasks[index], signal);
     }
     Ok(())
 }
@@ -1079,19 +1448,22 @@ pub fn take_pending_signal() -> Option<(i32, SigAction, u64, u64)> {
     let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    let sig = &mut scheduler.tasks[index].sig;
-    let ready = sig.pending & !sig.blocked;
-    if ready == 0 {
-        return None;
-    }
-    let signal = ready.trailing_zeros() as i32 + 1;
-    sig.pending &= !signal_bit(signal);
-    Some((
-        signal,
-        sig.actions[signal as usize],
-        sig.fault_addr,
-        sig.saved_mask.unwrap_or(sig.blocked),
-    ))
+    let (signal, fault_addr, saved_mask) = {
+        let sig = &mut scheduler.tasks[index].sig;
+        let ready = sig.pending & !sig.blocked;
+        if ready == 0 {
+            return None;
+        }
+        let signal = ready.trailing_zeros() as i32 + 1;
+        sig.pending &= !signal_bit(signal);
+        (
+            signal,
+            sig.fault_addr,
+            sig.saved_mask.unwrap_or(sig.blocked),
+        )
+    };
+    let action = scheduler.tasks[index].actions.lock()[signal as usize];
+    Some((signal, action, fault_addr, saved_mask))
 }
 
 /// `sigsuspend`: maskeyi geçici olarak `temp` yapar; özgün maske teslimata kadar saklanır.
@@ -1125,15 +1497,17 @@ pub fn enter_handler(signal: i32, nodefer: bool, resethand: bool) {
     let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    let sig = &mut scheduler.tasks[index].sig;
-    let action = sig.actions[signal as usize];
-    sig.blocked |= action.mask;
-    if !nodefer {
-        sig.blocked |= signal_bit(signal);
+    let action = scheduler.tasks[index].actions.lock()[signal as usize];
+    {
+        let sig = &mut scheduler.tasks[index].sig;
+        sig.blocked |= action.mask;
+        if !nodefer {
+            sig.blocked |= signal_bit(signal);
+        }
+        sig.blocked &= !UNBLOCKABLE;
     }
-    sig.blocked &= !UNBLOCKABLE;
     if resethand {
-        sig.actions[signal as usize] = SigAction::default();
+        scheduler.tasks[index].actions.lock()[signal as usize] = SigAction::default();
     }
 }
 
@@ -1170,10 +1544,10 @@ pub fn change_signal_action(signal: i32, new: Option<SigAction>) -> Result<SigAc
     let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    let sig = &mut scheduler.tasks[index].sig;
-    let old = sig.actions[signal as usize];
+    let old = scheduler.tasks[index].actions.lock()[signal as usize];
     if let Some(action) = new {
-        sig.actions[signal as usize] = action;
+        scheduler.tasks[index].actions.lock()[signal as usize] = action;
+        let sig = &mut scheduler.tasks[index].sig;
         // Yok sayılan sinyalin bekleyen örneği silinir (POSIX).
         if action.handler == SIG_IGN || (action.handler == SIG_DFL && default_ignored(signal)) {
             sig.pending &= !signal_bit(signal);
@@ -1185,9 +1559,9 @@ pub fn change_signal_action(signal: i32, new: Option<SigAction>) -> Result<SigAc
 /// `exec`: yakalanan sinyaller varsayılana döner, yok sayılanlar öyle kalır; bekleyenler ve alarm korunur.
 pub fn reset_signals_on_exec() {
     let cpu_id = smp::current_cpu_id();
-    let mut scheduler = SCHEDULER.lock();
+    let scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    for action in scheduler.tasks[index].sig.actions.iter_mut() {
+    for action in scheduler.tasks[index].actions.lock().iter_mut() {
         if action.handler != SIG_IGN {
             *action = SigAction::default();
         }
@@ -1217,8 +1591,9 @@ pub fn raise_fault_signal(signal: i32, address: u64) -> bool {
     let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
+    let handler = scheduler.tasks[index].actions.lock()[signal as usize].handler;
     let sig = &mut scheduler.tasks[index].sig;
-    if sig.actions[signal as usize].handler <= SIG_IGN || sig.blocked & signal_bit(signal) != 0 {
+    if handler <= SIG_IGN || sig.blocked & signal_bit(signal) != 0 {
         return false;
     }
     sig.pending |= signal_bit(signal);
@@ -1265,30 +1640,30 @@ pub fn current_fd(fd: usize) -> Option<Arc<dyn Handle>> {
     let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    scheduler.tasks[index].fds.get(fd)
+    scheduler.tasks[index].fds.lock().get(fd)
 }
 
 pub fn fd_insert(handle: Arc<dyn Handle>) -> Result<usize, Errno> {
     let cpu_id = smp::current_cpu_id();
-    let mut scheduler = SCHEDULER.lock();
+    let scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    scheduler.tasks[index].fds.insert(handle)
+    scheduler.tasks[index].fds.lock().insert(handle)
 }
 
 /// Kapatılan nesne döndürülür; son referansın kilit dışında bırakılması çağırana ait.
 pub fn fd_close(fd: usize) -> Result<Arc<dyn Handle>, Errno> {
     let cpu_id = smp::current_cpu_id();
-    let mut scheduler = SCHEDULER.lock();
+    let scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    scheduler.tasks[index].fds.close(fd)
+    scheduler.tasks[index].fds.lock().close(fd)
 }
 
 pub fn fd_dup2(old: usize, new: usize) -> Result<(), Errno> {
     let cpu_id = smp::current_cpu_id();
     let replaced = {
-        let mut scheduler = SCHEDULER.lock();
+        let scheduler = SCHEDULER.lock();
         let index = scheduler.current_index(cpu_id);
-        scheduler.tasks[index].fds.dup2(old, new)?
+        scheduler.tasks[index].fds.lock().dup2(old, new)?
     };
     drop(replaced);
     Ok(())
@@ -1298,28 +1673,28 @@ pub fn current_memory() -> UserMemory {
     let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    scheduler.tasks[index].memory.clone()
+    scheduler.tasks[index].memory.lock().clone()
 }
 
 pub fn set_memory(memory: UserMemory) {
     let cpu_id = smp::current_cpu_id();
-    let mut scheduler = SCHEDULER.lock();
+    let scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    scheduler.tasks[index].memory = memory;
+    *scheduler.tasks[index].memory.lock() = memory;
 }
 
 pub fn current_cwd() -> String {
     let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    scheduler.tasks[index].cwd.clone()
+    scheduler.tasks[index].cwd.lock().clone()
 }
 
 pub fn set_cwd(cwd: String) {
     let cpu_id = smp::current_cpu_id();
-    let mut scheduler = SCHEDULER.lock();
+    let scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    scheduler.tasks[index].cwd = cwd;
+    *scheduler.tasks[index].cwd.lock() = cwd;
 }
 
 /// Göreli yolu çalışma dizinine göre mutlak yapar (zaten mutlaksa olduğu gibi bırakır).
@@ -1352,7 +1727,10 @@ pub fn block_current() {
 pub fn wake(id: u64) {
     let mut scheduler = SCHEDULER.lock();
     if let Some(index) = scheduler.tasks.iter().position(|task| task.id == id) {
-        if scheduler.tasks[index].state == State::Blocked {
+        if matches!(
+            scheduler.tasks[index].state,
+            State::Blocked | State::Sleeping(_)
+        ) {
             scheduler.tasks[index].state = State::Ready;
             set_need_resched();
             crate::lapic::send_resched_ipi();
@@ -1365,14 +1743,19 @@ pub fn current_fds() -> FdTable {
     let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    scheduler.tasks[index].fds.clone()
+    scheduler.tasks[index].fds.lock().clone()
 }
 
 pub fn current_aspace() -> Option<AddressSpace> {
     let cpu_id = smp::current_cpu_id();
     let scheduler = SCHEDULER.lock();
     let index = scheduler.current_index(cpu_id);
-    scheduler.tasks[index].aspace
+    let tgid = scheduler.tasks[index].tgid;
+    scheduler
+        .tasks
+        .iter()
+        .find(|task| task.id == tgid)
+        .and_then(|task| task.aspace)
 }
 
 /// `exec` için: mevcut sürecin adres alanını değiştirir ve eskisini döndürür.
@@ -1380,7 +1763,8 @@ pub fn current_aspace() -> Option<AddressSpace> {
 pub fn replace_aspace(new: AddressSpace) -> Option<AddressSpace> {
     let cpu_id = smp::current_cpu_id();
     let mut scheduler = SCHEDULER.lock();
-    let index = scheduler.current_index(cpu_id);
+    let tgid = scheduler.tasks[scheduler.current_index(cpu_id)].tgid;
+    let index = scheduler.index_of(tgid);
     new.activate();
     scheduler.tasks[index].aspace.replace(new)
 }
@@ -1469,8 +1853,12 @@ fn schedule() {
 
             // Yeni görevin adres alanı ve ring 3'ten dönüş yığını. Kernel yarısı tüm
             // adres alanlarında aynı olduğundan şu anki yığında çalışmaya devam edebiliriz.
-            let target = scheduler.tasks[next_index]
-                .aspace
+            let next_tgid = scheduler.tasks[next_index].tgid;
+            let target = scheduler
+                .tasks
+                .iter()
+                .find(|task| task.id == next_tgid)
+                .and_then(|task| task.aspace)
                 .unwrap_or_else(AddressSpace::kernel);
             if !target.is_current() {
                 target.activate();
@@ -1487,7 +1875,7 @@ fn schedule() {
                 (*current_fpu).save();
                 (*next_fpu).restore();
             }
-            syscall::write_fs_base(scheduler.tasks[next_index].memory.fs_base);
+            syscall::write_fs_base(scheduler.tasks[next_index].fs_base);
 
             // `tasks` `Vec<Box<Task>>` olduğundan bu adres `Vec` yeniden ayrılsa da taşınmaz:
             // `switch_context` kilidi bıraktıktan sonra `rsp`'yi buraya yazar. Kutunun kendisi

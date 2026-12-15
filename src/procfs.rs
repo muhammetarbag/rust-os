@@ -244,7 +244,7 @@ impl Filesystem for ProcFs {
         let size = if kind == Kind::File {
             Self::text(inode)?.len() as u64
         } else if inode == SELF {
-            format!("/proc/{}", scheduler::current_id()).len() as u64
+            format!("/proc/{}", scheduler::current_pid()).len() as u64
         } else {
             0
         };
@@ -261,7 +261,7 @@ impl Filesystem for ProcFs {
         if inode != SELF {
             return Err(ENOENT);
         }
-        Ok(format!("/proc/{}", scheduler::current_id()))
+        Ok(format!("/proc/{}", scheduler::current_pid()))
     }
 
     fn read(&self, inode: InodeId, offset: u64, buffer: &mut [u8]) -> Result<usize, Errno> {

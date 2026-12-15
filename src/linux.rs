@@ -88,6 +88,8 @@ const SYS_MREMAP: u64 = 25;
 const SYS_MADVISE: u64 = 28;
 const SYS_DUP: u64 = 32;
 const SYS_NANOSLEEP: u64 = 35;
+const SYS_SCHED_YIELD: u64 = 24;
+const SYS_FUTEX: u64 = 202;
 const SYS_CLONE: u64 = 56;
 const SYS_VFORK: u64 = 58;
 const SYS_UNAME: u64 = 63;
@@ -114,6 +116,7 @@ const SYS_EPOLL_CREATE1: u64 = 291;
 const SYS_EPOLL_CREATE: u64 = 213;
 const SYS_READLINKAT: u64 = 267;
 const SYS_SET_TID_ADDRESS: u64 = 218;
+const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_OPENAT: u64 = 257;
@@ -441,20 +444,33 @@ fn sys_kill(pid: i64, signal: i64) -> Result<i64, Errno> {
     Ok(0)
 }
 
+fn sys_tkill(tid: i64, signal: i64) -> Result<i64, Errno> {
+    let tid = u64::try_from(tid).map_err(|_| EINVAL)?;
+    let signal = i32::try_from(signal).map_err(|_| EINVAL)?;
+    scheduler::send_thread_signal(None, tid, signal)?;
+    Ok(0)
+}
+
+fn sys_tgkill(tgid: i64, tid: i64, signal: i64) -> Result<i64, Errno> {
+    let tgid = u64::try_from(tgid).map_err(|_| EINVAL)?;
+    let tid = u64::try_from(tid).map_err(|_| EINVAL)?;
+    let signal = i32::try_from(signal).map_err(|_| EINVAL)?;
+    scheduler::send_thread_signal(Some(tgid), tid, signal)?;
+    Ok(0)
+}
+
 fn sys_arch_prctl(code: u64, address: u64) -> Result<i64, Errno> {
     match code {
         ARCH_SET_FS => {
             if address >= USER_TOP {
                 return Err(EINVAL);
             }
-            let mut memory = scheduler::current_memory();
-            memory.fs_base = address;
-            scheduler::set_memory(memory);
+            scheduler::set_current_fs_base(address);
             syscall::write_fs_base(address);
             Ok(0)
         }
         ARCH_GET_FS => {
-            let base = scheduler::current_memory().fs_base;
+            let base = scheduler::current_fs_base();
             process::copy_to_user(address, &base.to_le_bytes()).ok_or(EFAULT)?;
             Ok(0)
         }
@@ -682,8 +698,8 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
         SYS_RT_SIGSUSPEND => crate::signal::sys_rt_sigsuspend(a, b),
         SYS_ALARM => crate::signal::sys_alarm(a),
         SYS_SETITIMER => crate::signal::sys_setitimer(a, b, c),
-        SYS_TKILL => result(sys_kill(a as i64, b as i64)),
-        SYS_TGKILL => result(sys_kill(b as i64, c as i64)),
+        SYS_TKILL => result(sys_tkill(a as i64, b as i64)),
+        SYS_TGKILL => result(sys_tgkill(a as i64, b as i64, c as i64)),
         SYS_ARCH_PRCTL => result(sys_arch_prctl(a, b)),
         SYS_KILL => result(sys_kill(a as i64, b as i64)),
         SYS_SETPGID => result(scheduler::set_pgid(a, b).map(|()| 0)),
@@ -742,8 +758,13 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
             }
             0
         }
-        SYS_SET_TID_ADDRESS | SYS_GETTID => scheduler::current_id() as i64,
-        SYS_GETPPID => 1,
+        SYS_SET_TID_ADDRESS => {
+            scheduler::set_clear_child_tid(a);
+            scheduler::current_id() as i64
+        }
+        SYS_GETTID => scheduler::current_id() as i64,
+        SYS_GETPPID => scheduler::current_parent_pid() as i64,
+        SYS_SET_ROBUST_LIST => 0,
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => 0,
         SYS_UMASK => 0o22,
         SYS_EXIT_GROUP => scheduler::exit_process(a as i32),
@@ -761,6 +782,11 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
             seconds as i64
         }
         SYS_NANOSLEEP => result(sys_nanosleep(a)),
+        SYS_SCHED_YIELD => {
+            scheduler::yield_current();
+            0
+        }
+        SYS_FUTEX => crate::futex::sys_futex(a, b, c, d, e, f),
         SYS_FCNTL => result(sys_fcntl(a, b, c)),
         SYS_DUP => result(sys_dup(a)),
         SYS_DUP3 => sysfile::sys_dup2(a, b),
@@ -789,8 +815,9 @@ pub fn handle(frame: &mut SyscallFrame) -> i64 {
                 sysfile::sys_stat(b, c)
             }
         }
-        // musl `fork()` = clone(SIGCHLD); yalnızca çıkış sinyali içeren (bellek paylaşmayan) klonlar desteklenir.
+        // musl `fork()` = clone(SIGCHLD); pthreads için `CLONE_VM | CLONE_THREAD` de desteklenir.
         SYS_CLONE if a & !SIGCHLD_ONLY_MASK == 0 => process::fork(frame),
+        SYS_CLONE => process::clone_thread(frame, a, b, c, d, e),
         SYS_VFORK => process::fork(frame),
         number => {
             // Hangi çağrının eksik olduğunu görmek için günlüğe yazılır.

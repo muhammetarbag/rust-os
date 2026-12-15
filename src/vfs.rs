@@ -246,7 +246,7 @@ pub fn resolve(path: &str) -> Result<Resolved, Errno> {
 
 fn follow_proc_self(components: &mut Vec<String>) {
     if components.len() >= 2 && components[0] == "proc" && components[1] == "self" {
-        components[1] = crate::scheduler::current_id().to_string();
+        components[1] = crate::scheduler::current_pid().to_string();
     }
 }
 
